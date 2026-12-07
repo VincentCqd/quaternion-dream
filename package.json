@@ -1,0 +1,13 @@
+{
+  "name": "qj-os-quaternion-julia-workstation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A browser-based WebGL2 quaternion Julia set visualizer and audio-reactive workstation.",
+  "scripts": {
+    "check": "node --check src/app.js",
+    "serve": "python -m http.server 8765 --bind 127.0.0.1"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

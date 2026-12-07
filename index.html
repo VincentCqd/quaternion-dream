@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QJ/OS — Quaternion Julia Workstation</title>
+<meta name="description" content="A browser-based quaternion Julia set visualizer with WebGL2 rendering, audio-reactive scenes, stereo viewing and a live control workstation.">
+<meta name="theme-color" content="#050a0d">
+<link rel="stylesheet" href="src/styles.css">
+</head>
+<body>
+<div id="shell">
+ <header id="topbar">
+  <div id="brand">QJ/OS <span style="color:var(--muted);font-weight:400">— QUATERNION JULIA WORKSTATION</span></div>
+  <div id="topInfo"><span>GPU <b id="gpuName">WEBGL2</b></span><span>MODE <b id="topMode">MONO</b></span><span>AUDIO <b id="audioGlobalStatus">OFF</b></span><span>SESSION <b id="uptime">00:00</b></span></div>
+ </header>
+ <main id="workspace">
+  <section id="stage">
+   <canvas id="gl" aria-label="Quaternion Julia fractal view"></canvas>
+   <div id="hud"><span class="hud" id="status">RENDERER STARTING…</span><span class="hud renderModeHudButton" id="renderModeHud" role="button" tabindex="0" aria-label="Cycle viewport render mode" title="Click to cycle NORMAL / CRT / ASCII / CONTOUR">RENDER <b id="renderModeBadge">NORMAL</b> <span class="modeCycleGlyph">↻</span></span><span class="hud" id="viewState">MONO / LIVE</span><span class="hud" id="presentationToggle" role="button" tabindex="0" aria-label="Enter presentation mode" title="Presentation mode · P">PRESENT <b>[P]</b></span></div>
+   <div id="eyeLabels"><span id="leftEyeLabel">LEFT SCREEN ← LEFT EYE</span><span id="rightEyeLabel">RIGHT SCREEN ← RIGHT EYE</span></div>
+   <div id="musicVizPanel" aria-label="Live audio spectrum; use Cycle to change visualization"><div class="musicVizHead"><span>LIVE SIGNAL / <b id="musicVizStyle">BARS</b></span><button id="musicVizCycle" type="button" title="Cycle spectrum visualization">CYCLE ↻</button><b id="musicVizMode">AUDIO</b></div><canvas id="musicViz" width="420" height="104"></canvas></div>
+   <div id="paletteHud" class="floatHud" aria-label="Fractal palette control"><div class="floatHead" data-drag-handle><span>FRACTAL PALETTE</span><b>GLOBAL / MANUAL</b></div><div class="paletteControl"><button id="palettePrev" type="button" aria-label="Previous color theme">‹</button><select id="paletteSelect" aria-label="Choose fractal color theme"></select><button id="paletteNext" type="button" aria-label="Next color theme">›</button></div><div class="paletteFoot"><span id="paletteCurrentName">AURORA</span><span>CLICK / CYCLE</span></div></div>
+   <div id="nowPlaying" aria-live="off"><div class="np-kicker"><span>NOW PLAYING</span><b id="npSource">WAITING FOR AUDIO</b></div><div class="np-title" id="npTitle">No track detected</div><div class="np-artist" id="npArtist">Connect a music source</div><div class="np-track"><i id="npProgress"></i></div><div class="np-time"><span id="npElapsed">0:00</span><span id="npDuration">LIVE</span></div></div>
+   <div id="perfHud" aria-live="off"><div class="perfLine"><span>RENDER</span><b id="perfFps">-- FPS</b></div><div class="perfLine"><span>FRAME</span><b id="perfFrame">-- ms</b></div><div class="perfLine"><span>GPU / RES</span><b id="perfGpu">-- / --</b></div><div class="perfLine"><span>QUALITY SCALE</span><b id="perfScale">AUTO 1.00×</b></div></div>
+   <div id="formulaHud"><div class="formulaTitle">LIVE FORMULA / CURRENT STATE</div><div class="formulaEquation">q[n+1] = q[n]² + c</div><div id="formulaC">c = (-0.20, +0.70, +0.20, +0.00)</div><div id="formulaMeta">w=0.00 · ITER=14 · BAIL=4.0</div><div id="formulaCamera">YAW=35° · PITCH=20° · ZOOM=4.2</div><div id="formulaDance"><div class="fd-cell"><div class="fd-head"><span>Cx</span><b id="fdCx">0.00</b></div><div class="fd-track"><i id="fdBarCx"></i></div></div><div class="fd-cell"><div class="fd-head"><span>Cy</span><b id="fdCy">0.00</b></div><div class="fd-track"><i id="fdBarCy"></i></div></div><div class="fd-cell"><div class="fd-head"><span>Cz</span><b id="fdCz">0.00</b></div><div class="fd-track"><i id="fdBarCz"></i></div></div><div class="fd-cell"><div class="fd-head"><span>Cw</span><b id="fdCw">0.00</b></div><div class="fd-track"><i id="fdBarCw"></i></div></div></div></div>
+   <div id="mathHud" class="floatHud"><div class="floatHead" data-drag-handle><span>ORBITAL SIGNATURE / 4D</span><b>∿</b></div><div class="mathGrid"><span>‖c‖</span><b id="mathCnorm">0.00</b><span>R² ESCAPE</span><b id="mathBail2">16.00</b><span>HYPERPLANE</span><b id="mathPlane">w = 0.00</b><span>ORBIT ‖q₅‖</span><b id="mathOrbit">0.00</b></div><div class="mathOrbitLine" id="mathOrbitLine">0 → 0 → 0 → 0 → 0</div><div class="mathFoot">qₙ₊₁ = qₙ² + c · REAL ORBIT PROBE</div></div>
+   <div id="sliceFrame" class="floatHud"><div id="sliceTitle" class="floatHead"><span data-drag-handle>COMPLEX SLICE / x-y</span><b class="sliceReadout" id="sliceReadout">z=0 · w₂D=0.00</b></div><div class="sliceControls"><label for="sliceOffset">2D W</label><input id="sliceOffset" type="range" min="-1.5" max="1.5" step="0.01" value="0"><b id="sliceOffsetValue">0.00</b></div><canvas id="slice2d" width="270" height="150"></canvas></div>
+   <div id="sliceOrthFrame" class="floatHud"><div class="floatHead" data-drag-handle><span>ORTHOGONAL SLICE / x-z</span><b>y=0</b></div><canvas id="sliceOrth2d" width="190" height="112"></canvas></div>
+   <div id="miniParams" class="floatHud"><div class="floatHead" data-drag-handle><span>PARAMETER VECTOR / c</span><b>EDIT</b></div><div class="miniParam"><label>Cx</label><input id="miniCx" type="range" min="-1.2" max="1.2" step="0.01"><b id="miniCxV">0.00</b></div><div class="miniParam"><label>Cy</label><input id="miniCy" type="range" min="-1.2" max="1.2" step="0.01"><b id="miniCyV">0.00</b></div><div class="miniParam"><label>Cz</label><input id="miniCz" type="range" min="-1.2" max="1.2" step="0.01"><b id="miniCzV">0.00</b></div><div class="miniParam"><label>Cw</label><input id="miniCw" type="range" min="-1.2" max="1.2" step="0.01"><b id="miniCwV">0.00</b></div></div>
+   <div id="stageHint">PAN <b>ARROWS</b> · ORBIT <b>A/E R/F</b> · ZOOM <b>+ −</b><br>STEREO <b>V</b> · SWAP <b>X</b> · SYNTH <b>U</b> · TERMINAL <b>²</b><br>LAYOUT <b>DRAG DIVIDER</b> · SLICE <b>DRAG CORNER</b></div>
+  </section>
+  <div id="workspaceSplitter" role="separator" aria-label="Resize viewport and settings panel" aria-orientation="vertical" tabindex="0"></div>
+  <aside id="inspector">
+   <nav id="tabs">
+    <div class="tab active" data-page="system" role="button" tabindex="0" aria-label="System tab, shortcut 1"><span class="tabIndex">01</span><span class="tabName">SYS</span></div><div class="tab" data-page="fractal" role="button" tabindex="0" aria-label="Fractal tab, shortcut 2"><span class="tabIndex">02</span><span class="tabName">FRACT</span></div><div class="tab" data-page="camera" role="button" tabindex="0" aria-label="View tab, shortcut 3"><span class="tabIndex">03</span><span class="tabName">VIEW</span></div><div class="tab" data-page="audio" role="button" tabindex="0" aria-label="Audio tab, shortcut 4"><span class="tabIndex">04</span><span class="tabName">AUDIO</span></div><div class="tab" data-page="input" role="button" tabindex="0" aria-label="Input tab, shortcut 5"><span class="tabIndex">05</span><span class="tabName">INPUT</span></div><div class="tab" data-page="help" role="button" tabindex="0" aria-label="Help tab, shortcut 6"><span class="tabIndex">06</span><span class="tabName">HELP</span></div><div class="tab" data-page="hud" role="button" tabindex="0" aria-label="HUD layout tab, shortcut 7"><span class="tabIndex">07</span><span class="tabName">HUD</span></div>
+   </nav>
+   <section id="page"></section>
+   <div id="mediaDock" aria-label="Persistent audio player"></div>
+  </aside>
+ </main>
+ <footer id="console">
+  <div id="log"><div class="logline">QJ/OS kernel ready. GPU pipeline initialized.</div><div class="logline">Type <span class="accent">help</span> for commands · press <span class="amber">²</span> to focus command prompt.</div></div>
+  <div id="promptLine"><span id="promptMark">qj@julia:~$</span><input id="command" autocomplete="off" spellcheck="false" placeholder="press ² then type a command…" aria-label="Terminal command"><span id="promptHint">ENTER RUN · ESC EXIT</span></div>
+ </footer>
+</div>
+<script src="src/app.js" defer></script>
+</body>
+</html>
