@@ -2,7 +2,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const stage = $('stage'), canvas = $('gl'), statusEl = $('status'), viewState = $('viewState');
-const sliceCanvas = $('slice2d'), sliceCtx = sliceCanvas.getContext('2d', { alpha: false });
+const sliceCanvas = $('slice2d');
 const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance' });
 if (!gl) {
     $('gpuName').textContent = 'UNAVAILABLE';
@@ -576,9 +576,110 @@ else if (audioInputElement)
     parts.push(audioInputElement.paused ? 'FILE READY' : 'FILE PLAY'); if (audioEnabled)
     parts.push('SYNTH'); el.textContent = parts.join(' + ') || 'OFF'; }
 function updateStatus() { updateAudioGlobalStatus(); $('gpuName').textContent = gpuRenderer; $('topMode').textContent = stereo ? (crossEye ? 'CROSS' : 'PARALLEL') : 'MONO'; viewState.textContent = stereo ? `SBS / ${crossEye ? 'CROSS-EYE' : 'PARALLEL'}` : 'MONO / LIVE'; statusEl.textContent = `QJ/OS · ${canvas.width}×${canvas.height} · ${stereo ? '2 VIEWPORTS' : '1 VIEWPORT'}`; stage.classList.toggle('stereo', stereo); $('leftEyeLabel').textContent = stereo ? (crossEye ? 'LEFT SCREEN ← RIGHT EYE' : 'LEFT SCREEN ← LEFT EYE') : 'LEFT EYE'; $('rightEyeLabel').textContent = stereo ? (crossEye ? 'RIGHT SCREEN ← LEFT EYE' : 'RIGHT SCREEN ← RIGHT EYE') : 'RIGHT EYE'; }
+// ---- 2D slice panels on the GPU ----
+// The slices used to be computed per pixel in JavaScript: ~60 ms per redraw at large panel sizes, on the
+// main thread, which stalled the whole app several frames at a time whenever the formula changed. Each slice
+// canvas now gets its own small WebGL2 context running the same iteration; the CPU loop stays as fallback.
+const SLICE_FRAGMENT = `#version 300 es
+precision highp float;
+uniform vec2 uRes;
+uniform vec4 uC;
+uniform float uSlice, uBail2, uSpanY, uAnim, uAudioPhase;
+uniform int uMaxIter, uPlane;
+uniform vec3 uPalA, uPalB, uPalC, uPalD;
+out vec4 outColor;
+void main() {
+    float spanX=uSpanY*uRes.x/uRes.y;
+    float u=((gl_FragCoord.x-0.5)/(uRes.x-1.0)-0.5)*spanX;
+    float v=((gl_FragCoord.y-0.5)/(uRes.y-1.0)-0.5)*uSpanY;
+    float a=u, b=uPlane==1?0.0:v, c=uPlane==1?v:0.0, d=uSlice, r2=0.0;
+    int it=0;
+    for(int i=0;i<32;i++) {
+        if(i>=uMaxIter)break;
+        r2=a*a+b*b+c*c+d*d;
+        if(r2>uBail2)break;
+        float na=a*a-b*b-c*c-d*d+uC.x, nb=2.0*a*b+uC.y, nc=2.0*a*c+uC.z, nd=2.0*a*d+uC.w;
+        a=na;
+        b=nb;
+        c=nc;
+        d=nd;
+        it=i+1;
+    }
+    if(it>=uMaxIter) {
+        outColor=vec4(4.0/255.0, 12.0/255.0, 17.0/255.0, 1.0);
+        return;
+    }
+    float mag=sqrt(max(r2, 1.000001));
+    float smoothIt=float(it)+1.0-log(log(mag))/log(2.0);
+    float p=smoothIt/float(uMaxIter)*2.7+uAnim+0.04*(u-v)+uAudioPhase;
+    vec3 rgb=clamp(uPalA+uPalB*cos(6.2831853*(uPalC*p+uPalD)), 0.0, 1.0);
+    float shade=0.32+0.68*min(1.0, float(it)/10.0);
+    outColor=vec4(rgb*shade, 1.0);
+}
+`;
+const sliceGpuRenderers = new Map();
+function sliceGpuRenderer(targetCanvas) {
+    if (sliceGpuRenderers.has(targetCanvas))
+        return sliceGpuRenderers.get(targetCanvas);
+    let renderer = null;
+    try {
+        const g = targetCanvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, preserveDrawingBuffer: true });
+        if (g) {
+            const build = (type, src) => { const sh = g.createShader(type); g.shaderSource(sh, src); g.compileShader(sh); if (!g.getShaderParameter(sh, g.COMPILE_STATUS))
+                throw new Error(g.getShaderInfoLog(sh)); return sh; };
+            const prog = g.createProgram(), vs = build(g.VERTEX_SHADER, vertex), fs = build(g.FRAGMENT_SHADER, SLICE_FRAGMENT);
+            g.attachShader(prog, vs);
+            g.attachShader(prog, fs);
+            g.linkProgram(prog);
+            g.deleteShader(vs);
+            g.deleteShader(fs);
+            if (!g.getProgramParameter(prog, g.LINK_STATUS))
+                throw new Error(g.getProgramInfoLog(prog));
+            const vao = g.createVertexArray();
+            g.bindVertexArray(vao);
+            g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer());
+            g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), g.STATIC_DRAW);
+            const aPos = g.getAttribLocation(prog, 'aPos');
+            g.enableVertexAttribArray(aPos);
+            g.vertexAttribPointer(aPos, 2, g.FLOAT, false, 0, 0);
+            const loc = Object.fromEntries(['uRes', 'uC', 'uSlice', 'uBail2', 'uSpanY', 'uAnim', 'uAudioPhase', 'uMaxIter', 'uPlane', 'uPalA', 'uPalB', 'uPalC', 'uPalD'].map(n => [n, g.getUniformLocation(prog, n)]));
+            renderer = { g, prog, vao, loc };
+        }
+    }
+    catch (e) {
+        console.warn('2D slice GPU renderer unavailable, using CPU fallback:', e);
+        renderer = null;
+    }
+    sliceGpuRenderers.set(targetCanvas, renderer);
+    return renderer;
+}
+function slicesOnGpu() { return !!sliceGpuRenderer(sliceCanvas); }
 function renderSlicePlane(targetCanvas, plane, time = performance.now() / 1000) {
-    const ctx = targetCanvas.getContext('2d', { alpha: false }), w = targetCanvas.width, h = targetCanvas.height, img = ctx.createImageData(w, h), data = img.data;
+    const w = targetCanvas.width, h = targetCanvas.height;
     const { cx, cy, cz, cw, bailout, iterations } = state, slice = slice2dOffset, bail2 = bailout * bailout, maxIter = Math.min(32, Math.round(iterations) + 10), spanY = 3.5, spanX = spanY * w / h, audioSyncActive = audioReactiveEnabled && hasLiveAudioSource(), anim = !audioSyncActive && colorEnabled ? time * state.colorSpeed * .075 : 0, pal = displayPaletteAt(performance.now());
+    const gpu = sliceGpuRenderer(targetCanvas);
+    if (gpu) {
+        const { g, prog, vao, loc } = gpu, audioLive = hasLiveAudioSource();
+        g.viewport(0, 0, w, h);
+        g.useProgram(prog);
+        g.bindVertexArray(vao);
+        g.uniform2f(loc.uRes, w, h);
+        g.uniform4f(loc.uC, cx, cy, cz, cw);
+        g.uniform1f(loc.uSlice, slice);
+        g.uniform1f(loc.uBail2, bail2);
+        g.uniform1f(loc.uSpanY, spanY);
+        g.uniform1f(loc.uAnim, anim);
+        g.uniform1f(loc.uAudioPhase, audioSyncActive ? audioColorState.syncPhase : (audioLive ? audioColorState.manualHue : 0));
+        g.uniform1i(loc.uMaxIter, maxIter);
+        g.uniform1i(loc.uPlane, plane === 'xz' ? 1 : 0);
+        g.uniform3fv(loc.uPalA, pal.a);
+        g.uniform3fv(loc.uPalB, pal.b);
+        g.uniform3fv(loc.uPalC, pal.c);
+        g.uniform3fv(loc.uPalD, pal.d);
+        g.drawArrays(g.TRIANGLES, 0, 6);
+        return;
+    }
+    const ctx = targetCanvas.getContext('2d', { alpha: false }), img = ctx.createImageData(w, h), data = img.data;
     for (let py = 0; py < h; py++) {
         const v = (.5 - py / (h - 1)) * spanY;
         for (let px = 0; px < w; px++) {
@@ -1033,7 +1134,7 @@ function scheduleRender() {
 const SLICE_MIN_INTERVAL_MS = 90;
 let sliceTrailingTimer = 0;
 function renderSlicePreviewThrottled() {
-    const wait = SLICE_MIN_INTERVAL_MS - (performance.now() - lastSliceTime);
+    const wait = (slicesOnGpu() ? 0 : SLICE_MIN_INTERVAL_MS) - (performance.now() - lastSliceTime);
     if (wait <= 0) {
         renderSlicePreview();
         return;
@@ -2964,6 +3065,16 @@ if ('ResizeObserver' in window) {
         localStorage.setItem('qjos.sliceHeight', String(Math.round(sliceFrame.getBoundingClientRect().height)));
     }
     catch { } }).observe(sliceFrame);
+    // The orthogonal slice used to stay at 190×112 and be stretched by CSS; match its panel like the x-y slice.
+    const orthCanvas = $('sliceOrth2d'), orthFrame = $('sliceOrthFrame');
+    if (orthCanvas && orthFrame)
+        new ResizeObserver(() => { const r = orthCanvas.getBoundingClientRect(), d = Math.min(devicePixelRatio || 1, 1.35), w = Math.max(120, Math.round(r.width * d)), h = Math.max(70, Math.round(r.height * d)); if (w !== orthCanvas.width || h !== orthCanvas.height) {
+            orthCanvas.width = w;
+            orthCanvas.height = h;
+            sliceDirty = true;
+            if (!colorEnabled && !autoRunning && !audioReactiveEnabled)
+                renderSlicePreview();
+        } }).observe(orthFrame);
 }
 // Draggable presentation windows (drag their title bars; resize from the lower-right corner).
 const hudWindowIds = ['paletteHud', 'mathHud', 'sliceFrame', 'sliceOrthFrame', 'miniParams', 'formulaHud', 'perfHud', 'nowPlaying', 'musicVizPanel'];

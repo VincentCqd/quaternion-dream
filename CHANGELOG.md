@@ -9,6 +9,7 @@
 - Anti-aliasing: rays stop at pixel scale with edge coverage blending, plus progressive 16× supersampling while the view is still.
 - New Fractal tab sliders: EDGE SMOOTHING and BRIGHTNESS (both saved in `localStorage`).
 - Key hints on the Fractal and View tabs and in the viewport follow the current key map instead of fixed keys.
+- 2D slice panels render on the GPU (WebGL2, CPU fallback): ~60 ms → under 1 ms per redraw at large panel sizes, so they update every frame without stalling the app; the orthogonal slice now matches its panel resolution.
 
 ## 0.1.0 — initial GitHub-ready source package
 
