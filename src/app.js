@@ -95,8 +95,10 @@ vec3 shadeSurface(vec3 p, vec3 rd, float t) {
     float diff=max(dot(n, light), 0.0);
     float rim=pow(1.0-max(dot(n, -rd), 0.0), 3.0);
     float ao=clamp(1.0-t*0.035, 0.35, 1.0);
-    float bands=0.5+0.5*cos(8.0*length(p)+2.5*n.y);
-    vec3 base=mix(vec3(0.10, 0.48, 0.34), vec3(0.12, 0.43, 0.68), bands*0.45);
+    // The palette is the base colour, held still across the surface. The intensity / drive sliders only decide
+    // how much of the moving colour (Color Waves, or the music hue in Audio Sync) goes on top of it, so at 0%
+    // the fractal shows the plain palette rather than a fixed green.
+    vec3 base;
     float audioEnergy=clamp(dot(uAudioBands.xyz, vec3(0.42, 0.36, 0.22)), 0.0, 1.0);
     float audioAccent=clamp(uAudioBands.w, 0.0, 1.0);
     vec3 wave;
@@ -105,21 +107,23 @@ vec3 shadeSurface(vec3 p, vec3 rd, float t) {
         // Audio-sync owns its own palette and colour phase. It deliberately ignores
         // Color Waves toggle/intensity/speed/scale and follows the live spectrum instead.
         // Hue follows smoothed spectrum (uAudioPhase); beats only pulse the glow, never the hue.
-        float musicPhase=length(p)*0.43+0.16*n.y+uAudioPhase;
-        wave=rainbow(musicPhase);
+        float stillPhase=length(p)*0.43+0.16*n.y;
+        base=rainbow(stillPhase);
+        wave=rainbow(stillPhase+uAudioPhase);
         float musicBlend=clamp((0.38+uAudioEnergySmooth*0.40)*clamp(uAudioColorMix, 0.0, 1.35), 0.0, 0.92);
         base=mix(base, wave, musicBlend);
         audioGlow=clamp(audioEnergy*0.34+audioAccent*0.46, 0.0, 0.72)*clamp(uAudioColorMix, 0.0, 1.35);
     }
     else {
-        float phase=length(p)*uColorScale*0.48+0.16*n.y+uWavePhase+uAudioHueManual;
-        wave=rainbow(phase);
+        float stillPhase=length(p)*uColorScale*0.48+0.16*n.y+uAudioHueManual;
+        base=rainbow(stillPhase);
+        wave=rainbow(stillPhase+uWavePhase);
         float audioBlend=clamp(uAudioColorMix*(audioEnergy*0.48+audioAccent*0.34), 0.0, 0.82);
         float colorBlend=max(uColorCycle, audioBlend);
         base=mix(base, wave, colorBlend);
         audioGlow=clamp(audioEnergy*0.32+audioAccent*0.42, 0.0, 0.62)*uAudioColorMix;
     }
-    vec3 col=base*(0.22+0.9*diff)*ao+mix(vec3(0.12, 0.55, 0.38), wave, 0.75+audioGlow*0.25)*rim*(0.8+audioGlow);
+    vec3 col=base*(0.22+0.9*diff)*ao+mix(base, wave, 0.75+audioGlow*0.25)*rim*(0.8+audioGlow);
     col=pow(max(col, 0.0), vec3(0.85));
     return col;
 }
