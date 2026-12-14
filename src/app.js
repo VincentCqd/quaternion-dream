@@ -95,10 +95,11 @@ vec3 shadeSurface(vec3 p, vec3 rd, float t) {
     float diff=max(dot(n, light), 0.0);
     float rim=pow(1.0-max(dot(n, -rd), 0.0), 3.0);
     float ao=clamp(1.0-t*0.035, 0.35, 1.0);
-    // The palette is the base colour, held still across the surface. The intensity / drive sliders only decide
-    // how much of the moving colour (Color Waves, or the music hue in Audio Sync) goes on top of it, so at 0%
-    // the fractal shows the plain palette rather than a fixed green.
-    vec3 base;
+    // Base colour: the palette's average tone (its cosine centre), so every palette tints the fractal. The
+    // intensity / drive sliders set how strongly the palette's colour bands stand out from that tone. Blending
+    // toward a flat tone (not toward a still copy of the bands) keeps the bands moving at full speed at any
+    // intensity: crossfading still and moving bands made low intensity look like slow waves.
+    vec3 base=clamp(uPalA, 0.0, 1.0);
     float audioEnergy=clamp(dot(uAudioBands.xyz, vec3(0.42, 0.36, 0.22)), 0.0, 1.0);
     float audioAccent=clamp(uAudioBands.w, 0.0, 1.0);
     vec3 wave;
@@ -107,17 +108,13 @@ vec3 shadeSurface(vec3 p, vec3 rd, float t) {
         // Audio-sync owns its own palette and colour phase. It deliberately ignores
         // Color Waves toggle/intensity/speed/scale and follows the live spectrum instead.
         // Hue follows smoothed spectrum (uAudioPhase); beats only pulse the glow, never the hue.
-        float stillPhase=length(p)*0.43+0.16*n.y;
-        base=rainbow(stillPhase);
-        wave=rainbow(stillPhase+uAudioPhase);
+        wave=rainbow(length(p)*0.43+0.16*n.y+uAudioPhase);
         float musicBlend=clamp((0.38+uAudioEnergySmooth*0.40)*clamp(uAudioColorMix, 0.0, 1.35), 0.0, 0.92);
         base=mix(base, wave, musicBlend);
         audioGlow=clamp(audioEnergy*0.34+audioAccent*0.46, 0.0, 0.72)*clamp(uAudioColorMix, 0.0, 1.35);
     }
     else {
-        float stillPhase=length(p)*uColorScale*0.48+0.16*n.y+uAudioHueManual;
-        base=rainbow(stillPhase);
-        wave=rainbow(stillPhase+uWavePhase);
+        wave=rainbow(length(p)*uColorScale*0.48+0.16*n.y+uWavePhase+uAudioHueManual);
         float audioBlend=clamp(uAudioColorMix*(audioEnergy*0.48+audioAccent*0.34), 0.0, 0.82);
         float colorBlend=max(uColorCycle, audioBlend);
         base=mix(base, wave, colorBlend);
@@ -795,8 +792,8 @@ function renderViews(v, jitterX, jitterY) {
         gl.uniform1f(U.uAsciiCell, Math.max(2.35, 3.35 * q));
         gl.uniform4f(U.uC, state.cx, state.cy, state.cz, state.cw);
         gl.uniform1f(U.uTime, time);
-        // Color Waves animates the palette; with waves off the selected palette still colours the surface, frozen in place.
-        gl.uniform1f(U.uColorCycle, colorEnabled ? state.colorMix : 1);
+        // Intensity = strength of the palette bands, whether Color Waves is moving them or not (off = frozen).
+        gl.uniform1f(U.uColorCycle, state.colorMix);
         gl.uniform4f(U.uAudioBands, audioLive ? audioBands.bass : 0, audioLive ? audioBands.mid : 0, audioLive ? audioBands.high : 0, audioLive ? audioBands.beatPulse : 0);
         gl.uniform1i(U.uAudioSync, audioSyncActive ? 1 : 0);
         gl.uniform1f(U.uAudioColorMix, state.audioColorMix);

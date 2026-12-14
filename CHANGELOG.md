@@ -8,7 +8,7 @@
 - Fast slider drags no longer freeze the page: renders are coalesced to one per frame and the CPU-drawn 2D slices are throttled.
 - Anti-aliasing: rays stop at pixel scale with edge coverage blending, plus progressive 16× supersampling while the view is still.
 - New Fractal tab sliders: EDGE SMOOTHING and BRIGHTNESS (both saved in `localStorage`).
-- The palette is now the fractal's base colour: at 0% Color Wave Intensity or 0% Audio Color Drive the surface shows the selected palette, held still, instead of a fixed green with palette-coloured rims.
+- The palette is now the fractal's base colour: the surface starts from the palette's own tone instead of a fixed green, and Color Wave Intensity / Audio Color Drive set how strongly the palette's colour bands stand out. Intensity no longer changes how fast the waves appear to move, and it applies with Color Waves off too (frozen bands).
 - Key hints on the Fractal and View tabs and in the viewport follow the current key map instead of fixed keys.
 - 2D slice panels render on the GPU (WebGL2, CPU fallback): ~60 ms → under 1 ms per redraw at large panel sizes, so they update every frame without stalling the app; the orthogonal slice now matches its panel resolution.
 
