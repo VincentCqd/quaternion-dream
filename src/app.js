@@ -1,6 +1,18 @@
 // QJ/OS application entry point. Browser-native JavaScript; no bundler required.
 'use strict';
 const $ = id => document.getElementById(id);
+const IS_MOBILE = (() => {
+    try {
+        const uaMobile = navigator.userAgentData?.mobile || /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent);
+        const touchFirst = (navigator.maxTouchPoints || 0) > 0 && matchMedia('(pointer: coarse)').matches;
+        const smallScreen = Math.min(screen.width, screen.height) <= 1100;
+        return !!(uaMobile || (touchFirst && smallScreen));
+    }
+    catch {
+        return false;
+    }
+})();
+document.documentElement.classList.toggle('mobile', IS_MOBILE);
 const stage = $('stage'), canvas = $('gl'), statusEl = $('status'), viewState = $('viewState');
 const sliceCanvas = $('slice2d');
 const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, powerPreference: 'high-performance' });
@@ -225,13 +237,17 @@ void main() {
         col*=hit?1.0:0.52;
     }
     col*=uBrightness;
+    if(any(isnan(col))||any(isinf(col)))col=vec3(0.006, 0.012, 0.016);
     if(uCoverageMode==1)col=hit?vec3(1.0):vec3(0.0);
     outColor=vec4(max(col, 0.0), 1.0);
 }
 `;
 function compile(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
     throw new Error(gl.getShaderInfoLog(s)); return s; }
-const program = gl.createProgram(), vs = compile(gl.VERTEX_SHADER, vertex), fs = compile(gl.FRAGMENT_SHADER, fragment);
+let program, vao, U, pos;
+function initMainGl() {
+program = gl.createProgram();
+const vs = compile(gl.VERTEX_SHADER, vertex), fs = compile(gl.FRAGMENT_SHADER, fragment);
 gl.attachShader(program, vs);
 gl.attachShader(program, fs);
 gl.linkProgram(program);
@@ -240,16 +256,18 @@ gl.deleteShader(fs);
 if (!gl.getProgramParameter(program, gl.LINK_STATUS))
     throw new Error(gl.getProgramInfoLog(program));
 gl.useProgram(program);
-const vao = gl.createVertexArray();
+vao = gl.createVertexArray();
 gl.bindVertexArray(vao);
 const buffer = gl.createBuffer();
 gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
-const pos = gl.getAttribLocation(program, 'aPos');
+pos = gl.getAttribLocation(program, 'aPos');
 gl.enableVertexAttribArray(pos);
 gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
+U = Object.fromEntries(uNames.map(n => [n, gl.getUniformLocation(program, n)]));
+}
 const uNames = ['uResolution', 'uViewportX', 'uEyeOffset', 'uPanX', 'uPanY', 'uYaw', 'uPitch', 'uZoom', 'uSlice', 'uBailout', 'uTime', 'uColorCycle', 'uColorSpeed', 'uColorScale', 'uAudioColorMix', 'uAudioBands', 'uAudioPhase', 'uWavePhase', 'uAudioHueManual', 'uAudioEnergySmooth', 'uEdgeSmooth', 'uBrightness', 'uJitter', 'uPalA', 'uPalB', 'uPalC', 'uPalD', 'uIterations', 'uMaxSteps', 'uAsciiCell', 'uRenderMode', 'uCoverageMode', 'uAudioSync', 'uC'];
-const U = Object.fromEntries(uNames.map(n => [n, gl.getUniformLocation(program, n)]));
+initMainGl();
 let renderMode = 'NORMAL';
 const renderModes = ['NORMAL', 'CRT', 'ASCII', 'CONTOUR'];
 try {
@@ -294,6 +312,8 @@ const specs = [
     { id: 'edgeSmoothing', label: 'EDGE SMOOTHING', min: 0, max: 1.5, step: .05, fmt: v => Math.round(v * 100) + '%' },
     { id: 'brightness', label: 'BRIGHTNESS', min: .5, max: 2.5, step: .05, fmt: v => Math.round(v * 100) + '%' }
 ];
+if (IS_MOBILE)
+    state.quality = .8;
 const defaults = { ...state };
 // Display preferences persist across visits under qjos.<id> (fractal and camera parameters do not).
 const PERSISTED_PARAMS = ['edgeSmoothing', 'brightness'];
@@ -622,6 +642,11 @@ const sliceGpuRenderers = new Map();
 function sliceGpuRenderer(targetCanvas) {
     if (sliceGpuRenderers.has(targetCanvas))
         return sliceGpuRenderers.get(targetCanvas);
+    if (!targetCanvas.dataset.lossHandled) {
+        targetCanvas.dataset.lossHandled = '1';
+        targetCanvas.addEventListener('webglcontextlost', e => { e.preventDefault(); sliceGpuRenderers.set(targetCanvas, 'lost'); });
+        targetCanvas.addEventListener('webglcontextrestored', () => { sliceGpuRenderers.delete(targetCanvas); sliceDirty = true; renderSlicePreview(); });
+    }
     let renderer = null;
     try {
         const g = targetCanvas.getContext('webgl2', { antialias: false, alpha: false, depth: false, stencil: false, preserveDrawingBuffer: true });
@@ -654,11 +679,13 @@ function sliceGpuRenderer(targetCanvas) {
     sliceGpuRenderers.set(targetCanvas, renderer);
     return renderer;
 }
-function slicesOnGpu() { return !!sliceGpuRenderer(sliceCanvas); }
+function slicesOnGpu() { return !!sliceGpuRenderer(sliceCanvas); }  // 'lost' counts as GPU: skip, never CPU-draw
 function renderSlicePlane(targetCanvas, plane, time = performance.now() / 1000) {
     const w = targetCanvas.width, h = targetCanvas.height;
     const { cx, cy, cz, cw, bailout, iterations } = state, slice = slice2dOffset, bail2 = bailout * bailout, maxIter = Math.min(32, Math.round(iterations) + 10), spanY = 3.5, spanX = spanY * w / h, audioSyncActive = audioReactiveEnabled && hasLiveAudioSource(), anim = !audioSyncActive && colorEnabled ? time * state.colorSpeed * .075 : 0, pal = displayPaletteAt(performance.now());
     const gpu = sliceGpuRenderer(targetCanvas);
+    if (gpu === 'lost')
+        return;
     if (gpu) {
         const { g, prog, vao, loc } = gpu, audioLive = hasLiveAudioSource();
         g.viewport(0, 0, w, h);
@@ -814,10 +841,12 @@ function draw(scale = 1, time = performance.now() / 1000) {
     if (perfLastDrawAt)
         perfFrameMs = frameNow - perfLastDrawAt;
     perfLastDrawAt = frameNow;
-    const dpr = Math.min(devicePixelRatio || 1, 2);
+    if (gl.isContextLost())
+        return;
+    const dpr = Math.min(devicePixelRatio || 1, IS_MOBILE ? 1.5 : 2);
     let q = dpr * state.quality * scale * (adaptiveQualityEnabled ? adaptiveRenderScale : 1);
     const cssPixels = Math.max(1, canvas.clientWidth * canvas.clientHeight);
-    const pixelCapScale = Math.min(1, Math.sqrt(7000000 / (cssPixels * q * q)));
+    const pixelCapScale = Math.min(1, Math.sqrt(gpuPixelBudget() / (cssPixels * q * q)));
     q *= pixelCapScale;
     const w = Math.max(2, Math.floor(canvas.clientWidth * q)), h = Math.max(2, Math.floor(canvas.clientHeight * q));
     if (canvas.width !== w || canvas.height !== h) {
@@ -851,9 +880,40 @@ function draw(scale = 1, time = performance.now() / 1000) {
 // Once nothing has redrawn the scene for SUPERSAMPLE_IDLE_DELAY_MS, re-render the same frame with the ray
 // shifted to different sub-pixel positions and keep a running average, one sample per animation frame.
 // Any normal draw() (camera, sliders, music, animation) cancels it and shows the live single-sample frame.
-const SUPERSAMPLE_SAMPLES = 16, SUPERSAMPLE_IDLE_DELAY_MS = 180;
-const supersampleSupported = !!gl.getExtension('EXT_color_buffer_float');
+const SUPERSAMPLE_SAMPLES = IS_MOBILE ? 6 : 16, SUPERSAMPLE_IDLE_DELAY_MS = IS_MOBILE ? 400 : 180;
+let supersampleSupported = !!gl.getExtension('EXT_color_buffer_float');
 const ss = { tex: null, fb: null, w: 0, h: 0, count: 0, timer: 0, raf: 0, copyProgram: null, copyTexLoc: null };
+// ---- GPU context loss ----
+// Phones (and desktops under memory pressure) can drop the WebGL context, e.g. when one frame takes too long.
+// Without handling, the canvas stays blank for good. Ask the browser to restore it, rebuild everything, and
+// render at a lower pixel budget from then on so the same overload does not repeat.
+const GPU_PIXEL_BUDGET = IS_MOBILE ? 520000 : 7000000;
+let gpuBudgetScale = 1, gpuContextLosses = 0;
+function gpuPixelBudget() { return GPU_PIXEL_BUDGET * gpuBudgetScale; }
+canvas.addEventListener('webglcontextlost', e => {
+    e.preventDefault();
+    gpuContextLosses++;
+    gpuBudgetScale = Math.max(.2, gpuBudgetScale * .5);
+    Object.assign(ss, { tex: null, fb: null, w: 0, h: 0, count: 0, copyProgram: null, copyTexLoc: null });
+    clearTimeout(ss.timer);
+    cancelAnimationFrame(ss.raf);
+    ss.timer = ss.raf = 0;
+    if (statusEl)
+        statusEl.textContent = 'GPU RESET — RECOVERING…';
+    try { log('GPU context lost (the browser reset the graphics). Recovering at a lower resolution…'); } catch { }
+});
+canvas.addEventListener('webglcontextrestored', () => {
+    try {
+        initMainGl();
+        supersampleSupported = !!gl.getExtension('EXT_color_buffer_float');
+        log('GPU context restored · pixel budget now ' + Math.round(gpuBudgetScale * 100) + '% (' + gpuContextLosses + ' reset' + (gpuContextLosses > 1 ? 's' : '') + ' this session).');
+    }
+    catch (err) {
+        log('GPU context could not be rebuilt: ' + err.message + ' — reload the page.');
+        return;
+    }
+    requestRender();
+});
 function halton(index, base) { let f = 1, r = 0; while (index > 0) {
     f /= base;
     r += f * (index % base);
@@ -3078,6 +3138,8 @@ if ('ResizeObserver' in window) {
         } }).observe(orthFrame);
 }
 // Draggable presentation windows (drag their title bars; resize from the lower-right corner).
+// Phones start with only the palette switcher over the view; the rest can be switched on in the HUD settings.
+const MOBILE_HUD_DEFAULTS = { mathHud: false, sliceFrame: false, sliceOrthFrame: false, miniParams: false, formulaHud: false, perfHud: false, nowPlaying: false, musicVizPanel: false };
 const hudWindowIds = ['paletteHud', 'mathHud', 'sliceFrame', 'sliceOrthFrame', 'miniParams', 'formulaHud', 'perfHud', 'nowPlaying', 'musicVizPanel'];
 const hudPanelCatalog = [
     { id: 'paletteHud', label: 'FRACTAL PALETTE', description: 'Global manual colour theme selector' },
@@ -3108,7 +3170,10 @@ function hudVisibilityKey(mode) { return 'qjos.hudVisibility.' + mode; }
 function readHudVisibility(mode = hudLayoutMode()) {
     try {
         const parsed = JSON.parse(localStorage.getItem(hudVisibilityKey(mode)) || '{}');
-        return parsed && typeof parsed === 'object' ? parsed : {};
+        const saved = parsed && typeof parsed === 'object' ? parsed : {};
+        // On a phone the floating panels would cover the whole view: start with them hidden. Any panel the user
+        // switched on or off in the HUD settings keeps that choice.
+        return IS_MOBILE && mode === 'regular' ? { ...MOBILE_HUD_DEFAULTS, ...saved } : saved;
     }
     catch {
         return {};

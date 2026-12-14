@@ -1901,3 +1901,50 @@ html.presentation-mode #paletteHud {
   }
 }
 
+
+/* ---- PHONES AND TABLETS (html.mobile, set from touch hardware + physical screen size) ----
+   Chosen by orientation rather than width so it also applies in the browser's "Desktop site" mode, where a
+   phone reports a ~980 px wide layout. Portrait: 3D view on top, settings below. Landscape: settings on the
+   right at a width that leaves the view most of the screen. The terminal is hidden to free space. */
+html.mobile #console,
+html.mobile #workspaceSplitter,
+html.mobile #stageHint,
+html.mobile #hud #status,
+html.mobile #hud #viewState,
+html.mobile #brand span,
+html.mobile #topInfo span:nth-child(1),
+html.mobile #topInfo span:nth-child(4) {
+  display: none;
+}
+html.mobile #shell {
+  grid-template-rows: 30px minmax(0,1fr);
+}
+html.mobile #topbar {
+  padding: 0 10px;
+}
+html.mobile #inspector {
+  min-width: 0;
+  min-height: 0;
+}
+html.mobile #page {
+  overflow: auto;
+  -webkit-overflow-scrolling: touch;
+}
+@media (orientation: portrait) {
+  html.mobile #workspace {
+    grid-template-columns: minmax(0,1fr);
+    grid-template-rows: minmax(0,54fr) minmax(0,46fr);
+  }
+  html.mobile #inspector {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+@media (orientation: landscape) {
+  html.mobile #shell {
+    grid-template-rows: 26px minmax(0,1fr);
+  }
+  html.mobile #workspace {
+    grid-template-columns: minmax(0,1fr) minmax(240px,min(42vw,380px));
+  }
+}

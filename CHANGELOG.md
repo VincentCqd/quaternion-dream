@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Phones and tablets: detected from touch hardware and screen size (so it also works in the browser's "Desktop site" mode). Portrait puts the settings panel under the 3D view, landscape beside it; the terminal and most floating panels start hidden (switch them back on in the HUD tab). Lower default render scale, a pixel budget of about 0.5 megapixels and 6 still-frame samples instead of 16.
+- Recover from a lost GPU context instead of leaving a blank (white) view: the renderer and 2D slices are rebuilt and the pixel budget is halved for the rest of the session. Non-finite pixel values fall back to the background colour.
 - Fixed shader startup: `#version 300 es` must be on the first line of each shader.
 - Colour: palettes now colour the fractal with Color Waves off; procedural music palettes reach the screen; palette source changes crossfade from what is on screen; palette labels agree; theme crossfades take the short way round the colour wheel.
 - Audio Sync colour no longer strobes: colour phases are integrated per frame from smoothed bands instead of `rate × uTime`, and beats pulse the glow rather than the hue.
