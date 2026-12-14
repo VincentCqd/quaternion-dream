@@ -4,6 +4,8 @@ QJ/OS is a browser-based interactive workstation for exploring quaternion Julia 
 
 > **Status:** experimental personal project. The browser build is self-contained and has no third-party runtime dependencies. GPU performance and audio-capture behaviour vary by browser and hardware.
 
+**Try it in your browser:** <https://vincentcqd.github.io/quaternion-dream/> (needs WebGL2; tab audio capture works in desktop Chrome and Edge).
+
 ## Features
 
 - **3D quaternion Julia renderer** using WebGL2 and a fragment-shader raymarcher.
@@ -92,20 +94,14 @@ node --check src/app.js
 
 More detail is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-## Publish to GitHub
-
-Create an empty repository on GitHub, then run these commands from this folder (replace the URL with your repository URL):
+## Get the source
 
 ```sh
-git init
-git add .
-git commit -m "Initial QJ/OS source release"
-git branch -M main
-git remote add origin https://github.com/YOUR-USERNAME/YOUR-REPOSITORY.git
-git push -u origin main
+git clone https://github.com/VincentCqd/quaternion-dream.git
+cd quaternion-dream
 ```
 
-The archive does not contain a Git history or remote configuration. No license is included; choose a license before inviting reuse of a public repository.
+Then follow [Run locally](#run-locally). The live site is served by GitHub Pages straight from the `main` branch, so pushing to `main` updates it.
 
 ## Persistence and reset
 
