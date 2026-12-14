@@ -9,22 +9,29 @@ if (!gl) {
     statusEl.textContent = 'WEBGL2 NOT AVAILABLE';
     throw new Error('WebGL2 required');
 }
-const vertex = `
-#version 300 es
+const vertex = `#version 300 es
 in vec2 aPos;
 void main() {
     gl_Position=vec4(aPos, 0.0, 1.0);
 }
 `;
-const fragment = `
-#version 300 es
+const fragment = `#version 300 es
 precision highp float;
 out vec4 outColor;
 uniform int uCoverageMode, uAudioSync;
 uniform vec2 uResolution;
 uniform float uViewportX, uEyeOffset, uPanX, uPanY, uYaw, uPitch, uZoom, uSlice, uBailout, uTime, uColorCycle, uColorSpeed, uColorScale, uAsciiCell, uAudioColorMix;
 uniform vec3 uPalA, uPalB, uPalC, uPalD;
-\nuniform vec4 uAudioBands;
+// Colour phases integrated on the CPU each frame (see updateAudioColorState), so a change of
+// speed or loudness changes how fast colours drift instead of making the phase jump.
+uniform float uAudioPhase, uWavePhase, uAudioHueManual, uAudioEnergySmooth;
+// Edge smoothing (anti-aliasing) strength: 0 = original hard edges, 1 = default, 1.5 = softest.
+uniform float uEdgeSmooth;
+// Final brightness multiplier (1 = unchanged); applied after the render mode, so it also lifts CRT.
+uniform float uBrightness;
+// Sub-pixel ray offset in pixels (0 for normal frames; varies per sample while supersampling).
+uniform vec2 uJitter;
+uniform vec4 uAudioBands;
 uniform int uIterations, uMaxSteps;
 uniform int uRenderMode;
 uniform vec4 uC;
@@ -81,6 +88,41 @@ float asciiGlyph(int code, int x, int y) {
 float hash21(vec2 p) {
     return fract(sin(dot(p, vec2(127.1, 311.7)))*43758.5453);
 }
+// Surface shading for a ray that reached (or passed within a pixel of) the fractal at p, distance t.
+vec3 shadeSurface(vec3 p, vec3 rd, float t) {
+    vec3 n=normalAt(p);
+    vec3 light=normalize(vec3(-0.55, 0.8, -0.6));
+    float diff=max(dot(n, light), 0.0);
+    float rim=pow(1.0-max(dot(n, -rd), 0.0), 3.0);
+    float ao=clamp(1.0-t*0.035, 0.35, 1.0);
+    float bands=0.5+0.5*cos(8.0*length(p)+2.5*n.y);
+    vec3 base=mix(vec3(0.10, 0.48, 0.34), vec3(0.12, 0.43, 0.68), bands*0.45);
+    float audioEnergy=clamp(dot(uAudioBands.xyz, vec3(0.42, 0.36, 0.22)), 0.0, 1.0);
+    float audioAccent=clamp(uAudioBands.w, 0.0, 1.0);
+    vec3 wave;
+    float audioGlow;
+    if(uAudioSync==1) {
+        // Audio-sync owns its own palette and colour phase. It deliberately ignores
+        // Color Waves toggle/intensity/speed/scale and follows the live spectrum instead.
+        // Hue follows smoothed spectrum (uAudioPhase); beats only pulse the glow, never the hue.
+        float musicPhase=length(p)*0.43+0.16*n.y+uAudioPhase;
+        wave=rainbow(musicPhase);
+        float musicBlend=clamp((0.38+uAudioEnergySmooth*0.40)*clamp(uAudioColorMix, 0.0, 1.35), 0.0, 0.92);
+        base=mix(base, wave, musicBlend);
+        audioGlow=clamp(audioEnergy*0.34+audioAccent*0.46, 0.0, 0.72)*clamp(uAudioColorMix, 0.0, 1.35);
+    }
+    else {
+        float phase=length(p)*uColorScale*0.48+0.16*n.y+uWavePhase+uAudioHueManual;
+        wave=rainbow(phase);
+        float audioBlend=clamp(uAudioColorMix*(audioEnergy*0.48+audioAccent*0.34), 0.0, 0.82);
+        float colorBlend=max(uColorCycle, audioBlend);
+        base=mix(base, wave, colorBlend);
+        audioGlow=clamp(audioEnergy*0.32+audioAccent*0.42, 0.0, 0.62)*uAudioColorMix;
+    }
+    vec3 col=base*(0.22+0.9*diff)*ao+mix(vec3(0.12, 0.55, 0.38), wave, 0.75+audioGlow*0.25)*rim*(0.8+audioGlow);
+    col=pow(max(col, 0.0), vec3(0.85));
+    return col;
+}
 void main() {
     vec2 frag=gl_FragCoord.xy-vec2(uViewportX, 0.0);
     vec2 asciiCell=vec2(uAsciiCell, uAsciiCell*1.34);
@@ -88,7 +130,7 @@ void main() {
     if(uRenderMode==2) {
         sampleFrag=floor(frag/asciiCell)*asciiCell+asciiCell*0.5;
     }
-    vec2 uv=(sampleFrag-0.5*uResolution)/uResolution.y;
+    vec2 uv=(sampleFrag+uJitter-0.5*uResolution)/uResolution.y;
     if(uRenderMode==1) {
         float r2=dot(uv, uv);
         uv*=1.0+0.19*r2;
@@ -101,6 +143,9 @@ void main() {
     float t=0.0, tEnd=0.0, d=0.0;
     vec3 p=vec3(0.0);
     bool hit=false;
+    // Width of one pixel per unit of ray distance: uv advances 1/uResolution.y per pixel at focal length 1.6.
+    float pixelCone=1.0/(1.6*uResolution.y);
+    float nearCov=1e9, nearT=0.0;
     if(h>=0.0) {
         float root=sqrt(h);
         t=max(0.0, -b-root);
@@ -109,50 +154,34 @@ void main() {
             if(i>=uMaxSteps||t>tEnd)break;
             p=ro+rd*t;
             d=de(p);
-            float hitEps=0.00022+t*0.000010;
+            float footprint=pixelCone*t;
+            // Stop at about a third of a pixel. Resolving detail finer than a pixel cannot be displayed
+            // and only makes neighbouring pixels land on different filaments (jagged, shimmering edges).
+            float hitEps=max(0.00022+t*0.000010, footprint*0.35*uEdgeSmooth);
             if(d<hitEps) {
                 hit=true;
                 break;
             }
+            // Remember the closest approach relative to the pixel size, for edge coverage below.
+            float cov=d/footprint;
+            if(cov<nearCov) {
+                nearCov=cov;
+                nearT=t;
+            }
             t+=max(d*0.46, 0.00018);
         }
     }
-    vec3 col=vec3(0.006, 0.012, 0.016);
+    vec3 bg=vec3(0.006, 0.012, 0.016);
+    vec3 col=bg;
     if(hit) {
-        vec3 n=normalAt(p);
-        vec3 light=normalize(vec3(-0.55, 0.8, -0.6));
-        float diff=max(dot(n, light), 0.0);
-        float rim=pow(1.0-max(dot(n, -rd), 0.0), 3.0);
-        float ao=clamp(1.0-t*0.035, 0.35, 1.0);
-        float bands=0.5+0.5*cos(8.0*length(p)+2.5*n.y);
-        vec3 base=mix(vec3(0.10, 0.48, 0.34), vec3(0.12, 0.43, 0.68), bands*0.45);
-        float audioEnergy=clamp(dot(uAudioBands.xyz, vec3(0.42, 0.36, 0.22)), 0.0, 1.0);
-        float audioAccent=clamp(uAudioBands.w, 0.0, 1.0);
-        vec3 wave;
-        float audioGlow;
-        if(uAudioSync==1) {
-            // Audio-sync owns its own palette and colour phase. It deliberately ignores
-            // Color Waves toggle/intensity/speed/scale and follows the live spectrum instead.
-            float spectralHue=fract(uAudioBands.x*0.19+uAudioBands.y*0.34+uAudioBands.z*0.47+audioAccent*0.16);
-            float musicPhase=length(p)*0.43+0.16*n.y+spectralHue*0.72
-            +(uAudioBands.y-uAudioBands.x)*0.18+audioAccent*0.24
-            +uTime*(0.018+audioEnergy*0.105+uAudioBands.z*0.035);
-            wave=rainbow(musicPhase);
-            float musicBlend=clamp((0.38+audioEnergy*0.34+audioAccent*0.20)*clamp(uAudioColorMix, 0.0, 1.35), 0.0, 0.92);
-            base=mix(base, wave, musicBlend);
-            audioGlow=clamp(audioEnergy*0.34+audioAccent*0.46, 0.0, 0.72)*clamp(uAudioColorMix, 0.0, 1.35);
-        }
-        else {
-            float audioHue=((uAudioBands.x-uAudioBands.z)*0.22+(uAudioBands.y-0.28)*0.16+audioAccent*0.34)*uAudioColorMix;
-            float phase=length(p)*uColorScale*0.48+0.16*n.y+uTime*uColorSpeed*0.34+audioHue;
-            wave=rainbow(phase);
-            float audioBlend=clamp(uAudioColorMix*(audioEnergy*0.48+audioAccent*0.34), 0.0, 0.82);
-            float colorBlend=max(uColorCycle, audioBlend);
-            base=mix(base, wave, colorBlend);
-            audioGlow=clamp(audioEnergy*0.32+audioAccent*0.42, 0.0, 0.62)*uAudioColorMix;
-        }
-        col=base*(0.22+0.9*diff)*ao+mix(vec3(0.12, 0.55, 0.38), wave, 0.75+audioGlow*0.25)*rim*(0.8+audioGlow);
-        col=pow(max(col, 0.0), vec3(0.85));
+        col=shadeSurface(p, rd, t);
+    }
+    else if(uEdgeSmooth>0.001&&nearCov<uEdgeSmooth&&uCoverageMode==0) {
+        // Edge anti-aliasing: a ray that passed within a pixel of the surface gets the surface colour
+        // weighted by the fraction of the pixel the surface would cover, instead of a hard cut-off.
+        // uEdgeSmooth scales how far (in pixels) the soft edge reaches.
+        float coverage=1.0-smoothstep(0.35*uEdgeSmooth, uEdgeSmooth, nearCov);
+        col=mix(bg, shadeSurface(ro+rd*nearT, rd, nearT), coverage);
     }
     float vignette=1.0-0.22*dot(uv, uv);
     col*=vignette;
@@ -194,6 +223,7 @@ void main() {
         col=mix(col, contourColor, bands*(hit?0.68:0.0));
         col*=hit?1.0:0.52;
     }
+    col*=uBrightness;
     if(uCoverageMode==1)col=hit?vec3(1.0):vec3(0.0);
     outColor=vec4(max(col, 0.0), 1.0);
 }
@@ -217,7 +247,7 @@ gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1,
 const pos = gl.getAttribLocation(program, 'aPos');
 gl.enableVertexAttribArray(pos);
 gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0);
-const uNames = ['uResolution', 'uViewportX', 'uEyeOffset', 'uPanX', 'uPanY', 'uYaw', 'uPitch', 'uZoom', 'uSlice', 'uBailout', 'uTime', 'uColorCycle', 'uColorSpeed', 'uColorScale', 'uAudioColorMix', 'uAudioBands', 'uPalA', 'uPalB', 'uPalC', 'uPalD', 'uIterations', 'uMaxSteps', 'uAsciiCell', 'uRenderMode', 'uCoverageMode', 'uAudioSync', 'uC'];
+const uNames = ['uResolution', 'uViewportX', 'uEyeOffset', 'uPanX', 'uPanY', 'uYaw', 'uPitch', 'uZoom', 'uSlice', 'uBailout', 'uTime', 'uColorCycle', 'uColorSpeed', 'uColorScale', 'uAudioColorMix', 'uAudioBands', 'uAudioPhase', 'uWavePhase', 'uAudioHueManual', 'uAudioEnergySmooth', 'uEdgeSmooth', 'uBrightness', 'uJitter', 'uPalA', 'uPalB', 'uPalC', 'uPalD', 'uIterations', 'uMaxSteps', 'uAsciiCell', 'uRenderMode', 'uCoverageMode', 'uAudioSync', 'uC'];
 const U = Object.fromEntries(uNames.map(n => [n, gl.getUniformLocation(program, n)]));
 let renderMode = 'NORMAL';
 const renderModes = ['NORMAL', 'CRT', 'ASCII', 'CONTOUR'];
@@ -227,7 +257,7 @@ try {
         renderMode = savedMode;
 }
 catch { }
-const state = { iterations: 14, bailout: 4, slice: 0, cx: -.2, cy: .7, cz: .2, cw: 0, yaw: 35, pitch: 20, zoom: 4.2, eyeSeparation: .12, colorSpeed: .18, colorScale: 1.1, quality: 1.15, volume: .55, bassMix: .68, bassHz: 42, filterHz: 1900, modDepth: .34, motionAmount: .9, colorMix: .82, audioColorMix: .82, beatZoomAmount: 1.15 };
+const state = { iterations: 14, bailout: 4, slice: 0, cx: -.2, cy: .7, cz: .2, cw: 0, yaw: 35, pitch: 20, zoom: 4.2, eyeSeparation: .12, colorSpeed: .18, colorScale: 1.1, quality: 1.15, volume: .55, bassMix: .68, bassHz: 42, filterHz: 1900, modDepth: .34, motionAmount: .9, colorMix: .82, audioColorMix: .82, beatZoomAmount: 1.15, edgeSmoothing: 1, brightness: 1 };
 // Independent W coordinate for the 2D cross-section windows. Does not affect the main 3D viewport.
 let slice2dOffset = (() => { try {
     const n = Number(localStorage.getItem('qjos.slice2dOffset'));
@@ -259,9 +289,21 @@ const specs = [
     { id: 'motionAmount', label: 'AUDIO REACTIVITY', min: 0, max: 2, step: .05, fmt: v => v.toFixed(2) + 'x' },
     { id: 'audioColorMix', label: 'AUDIO COLOR DRIVE', min: 0, max: 1.5, step: .05, fmt: v => Math.round(v * 100) + '%' },
     { id: 'beatZoomAmount', label: 'BEAT ZOOM DEPTH', min: 0, max: 2, step: .05, fmt: v => v.toFixed(2) + 'x' },
-    { id: 'quality', label: 'RENDER SCALE', min: .5, max: 1.6, step: .05, fmt: v => v.toFixed(2) + 'x' }
+    { id: 'quality', label: 'RENDER SCALE', min: .5, max: 1.6, step: .05, fmt: v => v.toFixed(2) + 'x' },
+    { id: 'edgeSmoothing', label: 'EDGE SMOOTHING', min: 0, max: 1.5, step: .05, fmt: v => Math.round(v * 100) + '%' },
+    { id: 'brightness', label: 'BRIGHTNESS', min: .5, max: 2.5, step: .05, fmt: v => Math.round(v * 100) + '%' }
 ];
 const defaults = { ...state };
+// Display preferences persist across visits under qjos.<id> (fractal and camera parameters do not).
+const PERSISTED_PARAMS = ['edgeSmoothing', 'brightness'];
+for (const id of PERSISTED_PARAMS) {
+    try {
+        const raw = localStorage.getItem('qjos.' + id), spec = specs.find(x => x.id === id), saved = Number(raw);
+        if (raw !== null && spec && Number.isFinite(saved))
+            state[id] = Math.max(spec.min, Math.min(spec.max, saved));
+    }
+    catch { }
+}
 let selected = 0, page = 'system', pageIndex = 0, stereo = false, crossEye = false, colorEnabled = false, autoRunning = false, audioEnabled = false, mouseOrbit = true, dragging = false, interacting = false, lastX = 0, lastY = 0, panX = 0, panY = 0;
 let autoBase = null, autoStart = 0, animationActive = false, lastAnimatedFrame = 0, sliceDirty = true, lastSliceTime = 0, lastAudioSync = 0;
 const AUTO_IDLE_DELAY_MS = 12000;
@@ -349,6 +391,17 @@ try {
 catch { }
 let bindCapture = null, bindIndex = 0, paramDrag = null;
 const pageNames = ['system', 'fractal', 'camera', 'audio', 'input', 'help', 'hud'];
+// On-screen key hints read the live key map, so they stay correct after a rebind (Input tab or `bind`).
+function keycap(action) { return `<span class="keycap">${keyName(bindings[action])}</span>`; }
+function updateStageHint() {
+    const el = $('stageHint');
+    if (!el)
+        return;
+    const k = action => keyName(bindings[action]);
+    const arrows = bindings.panLeft === 'ArrowLeft' && bindings.panRight === 'ArrowRight' && bindings.panUp === 'ArrowUp' && bindings.panDown === 'ArrowDown';
+    const pan = arrows ? 'ARROWS' : `${k('panLeft')}/${k('panRight')}/${k('panUp')}/${k('panDown')}`;
+    el.innerHTML = `PAN <b>${pan}</b> · ORBIT <b>${k('yawLeft')}/${k('yawRight')} ${k('pitchUp')}/${k('pitchDown')}</b> · ZOOM <b>${k('zoomIn')} ${k('zoomOut')}</b><br>STEREO <b>${k('stereoToggle')}</b> · SWAP <b>${k('stereoSwap')}</b> · SYNTH <b>${k('audioToggle')}</b> · TERMINAL <b>²</b><br>LAYOUT <b>DRAG DIVIDER</b> · SLICE <b>DRAG CORNER</b>`;
+}
 function keyName(code) { const azerty = { KeyQ: 'A', KeyW: 'Z', KeyA: 'Q', KeyZ: 'W', KeyM: ',', Comma: ';', Period: ':', Semicolon: 'M', Quote: 'Ù', BracketLeft: '^', BracketRight: '$', Backquote: '²', Equal: '+', Digit6: '−' }; const aliases = { ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓', BracketLeft: '^', BracketRight: '$', Comma: ';', Period: ':', Minus: '−', Equal: '+', Digit6: '−', Space: 'ESPACE', Escape: 'ÉCHAP', Enter: 'ENTRÉE', Backquote: '²', NumpadAdd: 'NUM +', NumpadSubtract: 'NUM −', Slash: '/', }; if (azerty[code])
     return azerty[code]; if (aliases[code])
     return aliases[code]; if (/^Key[A-Z]$/.test(code))
@@ -371,6 +424,7 @@ function fmt(id) { const s = specs.find(x => x.id === id); return s ? s.fmt(stat
 function paramRows(ids) { return `<div class="paramRows">${ids.map(id => { const s = specs.find(x => x.id === id), i = specs.indexOf(s), pct = ((state[id] - s.min) / (s.max - s.min)) * 100; return `<div class="paramRow ${i === selected ? 'selected' : ''}" data-param="${id}" role="slider" tabindex="0" aria-label="${s.label}" aria-valuemin="${s.min}" aria-valuemax="${s.max}" aria-valuenow="${state[id]}" style="--fill:${pct.toFixed(1)}%"><span class="num">${String(i + 1).padStart(2, '0')}</span><span>${s.label}</span><span class="val">${s.fmt(state[id])}</span></div>`; }).join('')}</div>`; }
 function metric(label, value) { return `<div class="metricLine"><span>${label}</span><span>${value}</span></div>`; }
 function renderPage() {
+    updateStageHint();
     const inspector = $('inspector');
     inspector.classList.toggle('audioMode', page === 'audio');
     inspector.classList.toggle('hasAudioFile', !!audioInputElement);
@@ -389,12 +443,12 @@ function renderPage() {
     if (page === 'fractal') {
         title = 'FRACTAL PARAMETERS';
         sub = '2 / SELECT + TUNE';
-        body = `<div class="renderModeControl"><label for="renderModeSelect">RENDER MODE</label><select id="renderModeSelect">${renderModes.map(m => `<option value="${m}" ${m === renderMode ? 'selected' : ''}>${m}</option>`).join('')}</select></div>${paramRows(['iterations', 'bailout', 'slice', 'cx', 'cy', 'cz', 'cw', 'colorMix', 'colorSpeed', 'colorScale', 'quality'])}<div class="fractalQuickInfo"><span>SELECTED <b id="selectedParamLabel" class="accent">${specs[selected].label}</b> <b id="selectedParamValue" class="amber">${fmt(specs[selected].id)}</b></span><span><span class="keycap">↑</span>/<span class="keycap">↓</span> SELECT · <span class="keycap">,</span>/<span class="keycap">;</span> TUNE · DRAG</span><span>AUDIO SYNC BYPASSES COLOR WAVES · MUSIC SPECTRUM DRIVES ITS OWN PALETTE</span></div>`;
+        body = `<div class="renderModeControl"><label for="renderModeSelect">RENDER MODE</label><select id="renderModeSelect">${renderModes.map(m => `<option value="${m}" ${m === renderMode ? 'selected' : ''}>${m}</option>`).join('')}</select></div>${paramRows(['iterations', 'bailout', 'slice', 'cx', 'cy', 'cz', 'cw', 'colorMix', 'colorSpeed', 'colorScale', 'quality', 'edgeSmoothing', 'brightness'])}<div class="fractalQuickInfo"><span>SELECTED <b id="selectedParamLabel" class="accent">${specs[selected].label}</b> <b id="selectedParamValue" class="amber">${fmt(specs[selected].id)}</b></span><span>${keycap('paramPrev')}/${keycap('paramNext')} SELECT · ${keycap('paramDec')}/${keycap('paramInc')} TUNE · DRAG</span><span>AUDIO SYNC BYPASSES COLOR WAVES · MUSIC SPECTRUM DRIVES ITS OWN PALETTE</span></div>`;
     }
     if (page === 'camera') {
         title = 'VIEW / STEREOSCOPY';
         sub = '3 / CAMERA & EYE GEOMETRY';
-        body = `<div class="readGrid"><div class="readCell"><small>YAW / PITCH</small><strong id="cameraYawPitch">${state.yaw.toFixed(0)}° / ${state.pitch.toFixed(0)}°</strong></div><div class="readCell"><small>CAMERA DISTANCE</small><strong id="cameraDistance">${state.zoom.toFixed(2)}</strong></div><div class="readCell"><small>PAN X / Y</small><strong id="cameraPan">${panX.toFixed(2)} / ${panY.toFixed(2)}</strong></div><div class="readCell"><small>BASE / CROSS-EYE Δ</small><strong id="cameraStereoSeparation">${state.eyeSeparation.toFixed(3)} / ${(state.eyeSeparation * .62).toFixed(3)}</strong></div></div><div class="info">STEREO OUTPUT<br><b class="accent">${stereo ? (crossEye ? 'CROSS-EYE' : 'PARALLEL') : 'MONO'}</b><br>Left screen: <b>${stereo ? (crossEye ? 'RIGHT eye' : 'LEFT eye') : '—'}</b><br>Right screen: <b>${stereo ? (crossEye ? 'LEFT eye' : 'RIGHT eye') : '—'}</b></div>${paramRows(['eyeSeparation', 'zoom', 'yaw', 'pitch'])}<div class="info" style="margin-top:auto"><span class="keycap">V</span> mono / stereo · <span class="keycap">X</span> swap the two rendered eye images (also enables stereo) · cross-eye uses 62% of base separation; range 0.000–1.500 (large values can make fusion difficult). Drag the separation row to tune it. Drag any parameter row to adjust it; use , / ; for fine changes.</div>`;
+        body = `<div class="readGrid"><div class="readCell"><small>YAW / PITCH</small><strong id="cameraYawPitch">${state.yaw.toFixed(0)}° / ${state.pitch.toFixed(0)}°</strong></div><div class="readCell"><small>CAMERA DISTANCE</small><strong id="cameraDistance">${state.zoom.toFixed(2)}</strong></div><div class="readCell"><small>PAN X / Y</small><strong id="cameraPan">${panX.toFixed(2)} / ${panY.toFixed(2)}</strong></div><div class="readCell"><small>BASE / CROSS-EYE Δ</small><strong id="cameraStereoSeparation">${state.eyeSeparation.toFixed(3)} / ${(state.eyeSeparation * .62).toFixed(3)}</strong></div></div><div class="info">STEREO OUTPUT<br><b class="accent">${stereo ? (crossEye ? 'CROSS-EYE' : 'PARALLEL') : 'MONO'}</b><br>Left screen: <b>${stereo ? (crossEye ? 'RIGHT eye' : 'LEFT eye') : '—'}</b><br>Right screen: <b>${stereo ? (crossEye ? 'LEFT eye' : 'RIGHT eye') : '—'}</b></div>${paramRows(['eyeSeparation', 'zoom', 'yaw', 'pitch'])}<div class="info" style="margin-top:auto">${keycap('stereoToggle')} mono / stereo · ${keycap('stereoSwap')} swap the two rendered eye images (also enables stereo) · cross-eye uses 62% of base separation; range 0.000–1.500 (large values can make fusion difficult). Drag the separation row to tune it. Drag any parameter row to adjust it; use ${keyName(bindings.paramDec)} / ${keyName(bindings.paramInc)} for fine changes.</div>`;
     }
     if (page === 'audio') {
         title = 'AUDIO / INPUT & SYNTH';
@@ -524,7 +578,7 @@ else if (audioInputElement)
 function updateStatus() { updateAudioGlobalStatus(); $('gpuName').textContent = gpuRenderer; $('topMode').textContent = stereo ? (crossEye ? 'CROSS' : 'PARALLEL') : 'MONO'; viewState.textContent = stereo ? `SBS / ${crossEye ? 'CROSS-EYE' : 'PARALLEL'}` : 'MONO / LIVE'; statusEl.textContent = `QJ/OS · ${canvas.width}×${canvas.height} · ${stereo ? '2 VIEWPORTS' : '1 VIEWPORT'}`; stage.classList.toggle('stereo', stereo); $('leftEyeLabel').textContent = stereo ? (crossEye ? 'LEFT SCREEN ← RIGHT EYE' : 'LEFT SCREEN ← LEFT EYE') : 'LEFT EYE'; $('rightEyeLabel').textContent = stereo ? (crossEye ? 'RIGHT SCREEN ← LEFT EYE' : 'RIGHT SCREEN ← RIGHT EYE') : 'RIGHT EYE'; }
 function renderSlicePlane(targetCanvas, plane, time = performance.now() / 1000) {
     const ctx = targetCanvas.getContext('2d', { alpha: false }), w = targetCanvas.width, h = targetCanvas.height, img = ctx.createImageData(w, h), data = img.data;
-    const { cx, cy, cz, cw, bailout, iterations } = state, slice = slice2dOffset, bail2 = bailout * bailout, maxIter = Math.min(32, Math.round(iterations) + 10), spanY = 3.5, spanX = spanY * w / h, audioSyncActive = audioReactiveEnabled && hasLiveAudioSource(), anim = !audioSyncActive && colorEnabled ? time * state.colorSpeed * .075 : 0, pal = audioSyncActive ? audioSyncPaletteAt(performance.now()) : paletteForRender(performance.now());
+    const { cx, cy, cz, cw, bailout, iterations } = state, slice = slice2dOffset, bail2 = bailout * bailout, maxIter = Math.min(32, Math.round(iterations) + 10), spanY = 3.5, spanX = spanY * w / h, audioSyncActive = audioReactiveEnabled && hasLiveAudioSource(), anim = !audioSyncActive && colorEnabled ? time * state.colorSpeed * .075 : 0, pal = displayPaletteAt(performance.now());
     for (let py = 0; py < h; py++) {
         const v = (.5 - py / (h - 1)) * spanY;
         for (let px = 0; px < w; px++) {
@@ -547,9 +601,7 @@ function renderSlicePlane(targetCanvas, plane, time = performance.now() / 1000) 
                 data[k + 2] = 17;
             }
             else {
-                const mag = Math.sqrt(Math.max(r2, 1.000001)), smooth = it + 1 - Math.log(Math.log(mag)) / Math.log(2), audioLive = hasLiveAudioSource(), audioPhase = audioSyncActive
-                    ? (audioBands.bass * .19 + audioBands.mid * .34 + audioBands.high * .47 + audioBands.beatPulse * .16) * .72
-                    : (audioLive ? ((audioBands.bass - audioBands.high) * .22 + (audioBands.mid - .28) * .16 + audioBands.beatPulse * .34) * state.audioColorMix : 0), p = (smooth / maxIter) * 2.7 + anim + .04 * (u - v) + audioPhase, rgb = [0, 1, 2].map(j => clamp(pal.a[j] + pal.b[j] * Math.cos(Math.PI * 2 * (pal.c[j] * p + pal.d[j])), 0, 1)), shade = .32 + .68 * Math.min(1, it / 10);
+                const mag = Math.sqrt(Math.max(r2, 1.000001)), smooth = it + 1 - Math.log(Math.log(mag)) / Math.log(2), audioLive = hasLiveAudioSource(), audioPhase = audioSyncActive ? audioColorState.syncPhase : (audioLive ? audioColorState.manualHue : 0), p = (smooth / maxIter) * 2.7 + anim + .04 * (u - v) + audioPhase, rgb = [0, 1, 2].map(j => clamp(pal.a[j] + pal.b[j] * Math.cos(Math.PI * 2 * (pal.c[j] * p + pal.d[j])), 0, 1)), shade = .32 + .68 * Math.min(1, it / 10);
                 data[k] = Math.round(255 * rgb[0] * shade);
                 data[k + 1] = Math.round(255 * rgb[1] * shade);
                 data[k + 2] = Math.round(255 * rgb[2] * shade);
@@ -586,34 +638,34 @@ function updateFormulaHud(now = performance.now()) {
     if (badge)
         badge.textContent = renderMode;
 }
-function draw(scale = 1, time = performance.now() / 1000) {
-    const frameNow = performance.now();
-    if (perfLastDrawAt)
-        perfFrameMs = frameNow - perfLastDrawAt;
-    perfLastDrawAt = frameNow;
-    const dpr = Math.min(devicePixelRatio || 1, 2);
-    let q = dpr * state.quality * scale * (adaptiveQualityEnabled ? adaptiveRenderScale : 1);
-    const cssPixels = Math.max(1, canvas.clientWidth * canvas.clientHeight);
-    const pixelCapScale = Math.min(1, Math.sqrt(7000000 / (cssPixels * q * q)));
-    q *= pixelCapScale;
-    const w = Math.max(2, Math.floor(canvas.clientWidth * q)), h = Math.max(2, Math.floor(canvas.clientHeight * q));
-    if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-    }
-    gl.useProgram(program);
-    gl.bindVertexArray(vao);
-    gl.clearColor(.006, .012, .016, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    const audioLive = hasLiveAudioSource(), audioSyncActive = audioReactiveEnabled && audioLive;
-    const pal = audioSyncActive ? audioSyncPaletteAt(frameNow) : paletteForRender(time * 1000);
-    gl.uniform3fv(U.uPalA, pal.a);
-    gl.uniform3fv(U.uPalB, pal.b);
-    gl.uniform3fv(U.uPalC, pal.c);
-    gl.uniform3fv(U.uPalD, pal.d);
-    const stepQuality = clamp(q / (dpr * Math.max(.5, state.quality)), .42, 1.0);
-    const marchSteps = clamp(Math.round(164 + 54 * stepQuality - (stereo ? 12 : 0) - (interacting ? 24 : 0) - (renderMode === 'ASCII' ? 14 : 0)), 112, 218);
-    const query = (++gpuTimerFrame % 6 === 0) ? beginGpuTimer() : null;
+// Colour phases for the shader, integrated over time rather than computed as rate × uTime. A rate × uTime
+// product turns every small change in loudness (or in the Color Speed slider) into a phase jump that grows
+// with session length, which reads as rapid colour flashing.
+const AUDIO_COLOR_BAND_SMOOTH_S = 1.2, AUDIO_COLOR_HUE_SMOOTH_S = 2.6;
+const audioColorState = { last: 0, phase: 0, wavePhase: 0, bass: 0, mid: 0, high: 0, energy: 0, hue: 0, syncPhase: 0, manualHue: 0 };
+function updateAudioColorState(now, audioLive) {
+    const s = audioColorState, dt = s.last ? clamp((now - s.last) / 1000, 0, .1) : 0;
+    s.last = now;
+    if (colorEnabled)
+        s.wavePhase += dt * state.colorSpeed * .34;
+    const kBand = 1 - Math.exp(-dt / AUDIO_COLOR_BAND_SMOOTH_S), kHue = 1 - Math.exp(-dt / AUDIO_COLOR_HUE_SMOOTH_S);
+    s.bass += ((audioLive ? audioBands.bass : 0) - s.bass) * kBand;
+    s.mid += ((audioLive ? audioBands.mid : 0) - s.mid) * kBand;
+    s.high += ((audioLive ? audioBands.high : 0) - s.high) * kBand;
+    s.energy = clamp(s.bass * .42 + s.mid * .36 + s.high * .22, 0, 1);
+    // Spectral "tint": a bounded, continuous offset (no fract), so it never wraps around the wheel in one frame.
+    s.hue += ((s.bass * .19 + s.mid * .34 + s.high * .47) - s.hue) * kHue;
+    const drive = clamp(state.audioColorMix, 0, 1.35);
+    // Louder music drifts the colours faster, but always as a speed, never as a jump.
+    s.phase += dt * (.018 + (s.energy * .105 + s.high * .035) * drive);
+    s.syncPhase = s.phase + (s.hue * .72 + (s.mid - s.bass) * .18) * drive;
+    s.manualHue = audioLive ? ((s.bass - s.high) * .22 + (s.mid - .28) * .16) * state.audioColorMix : 0;
+}
+// Renders every viewport (one, or two in stereo) into the currently bound framebuffer.
+// jitterX/jitterY shift each pixel's ray by a sub-pixel amount, used by progressive supersampling.
+let lastViewRender = null;
+function renderViews(v, jitterX, jitterY) {
+    const { w, h, q, marchSteps, time, audioLive, audioSyncActive } = v;
     const count = stereo ? 2 : 1, half = Math.floor(w / 2);
     for (let slot = 0; slot < count; slot++) {
         const x = stereo ? slot * half : 0, vw = stereo ? (slot === 0 ? half : w - half) : w;
@@ -638,19 +690,178 @@ function draw(scale = 1, time = performance.now() / 1000) {
         gl.uniform1f(U.uAsciiCell, Math.max(2.35, 3.35 * q));
         gl.uniform4f(U.uC, state.cx, state.cy, state.cz, state.cw);
         gl.uniform1f(U.uTime, time);
-        gl.uniform1f(U.uColorCycle, colorEnabled ? state.colorMix : 0);
+        // Color Waves animates the palette; with waves off the selected palette still colours the surface, frozen in place.
+        gl.uniform1f(U.uColorCycle, colorEnabled ? state.colorMix : 1);
         gl.uniform4f(U.uAudioBands, audioLive ? audioBands.bass : 0, audioLive ? audioBands.mid : 0, audioLive ? audioBands.high : 0, audioLive ? audioBands.beatPulse : 0);
         gl.uniform1i(U.uAudioSync, audioSyncActive ? 1 : 0);
         gl.uniform1f(U.uAudioColorMix, state.audioColorMix);
-        gl.uniform1f(U.uColorSpeed, state.colorSpeed);
+        gl.uniform1f(U.uColorSpeed, colorEnabled ? state.colorSpeed : 0);
         gl.uniform1f(U.uColorScale, state.colorScale);
+        gl.uniform1f(U.uAudioPhase, audioColorState.syncPhase);
+        gl.uniform1f(U.uWavePhase, audioColorState.wavePhase);
+        gl.uniform1f(U.uAudioHueManual, audioColorState.manualHue);
+        gl.uniform1f(U.uAudioEnergySmooth, audioColorState.energy);
+        gl.uniform1f(U.uEdgeSmooth, state.edgeSmoothing);
+        gl.uniform1f(U.uBrightness, state.brightness);
+        gl.uniform2f(U.uJitter, jitterX, jitterY);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
+}
+function draw(scale = 1, time = performance.now() / 1000) {
+    const frameNow = performance.now();
+    if (perfLastDrawAt)
+        perfFrameMs = frameNow - perfLastDrawAt;
+    perfLastDrawAt = frameNow;
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    let q = dpr * state.quality * scale * (adaptiveQualityEnabled ? adaptiveRenderScale : 1);
+    const cssPixels = Math.max(1, canvas.clientWidth * canvas.clientHeight);
+    const pixelCapScale = Math.min(1, Math.sqrt(7000000 / (cssPixels * q * q)));
+    q *= pixelCapScale;
+    const w = Math.max(2, Math.floor(canvas.clientWidth * q)), h = Math.max(2, Math.floor(canvas.clientHeight * q));
+    if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+    }
+    gl.useProgram(program);
+    gl.bindVertexArray(vao);
+    gl.clearColor(.006, .012, .016, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    const audioLive = hasLiveAudioSource(), audioSyncActive = audioReactiveEnabled && audioLive;
+    updateAudioColorState(frameNow, audioLive);
+    const pal = displayPaletteAt(frameNow);
+    gl.uniform3fv(U.uPalA, pal.a);
+    gl.uniform3fv(U.uPalB, pal.b);
+    gl.uniform3fv(U.uPalC, pal.c);
+    gl.uniform3fv(U.uPalD, pal.d);
+    const stepQuality = clamp(q / (dpr * Math.max(.5, state.quality)), .42, 1.0);
+    const marchSteps = clamp(Math.round(164 + 54 * stepQuality - (stereo ? 12 : 0) - (interacting ? 24 : 0) - (renderMode === 'ASCII' ? 14 : 0)), 112, 218);
+    const query = (++gpuTimerFrame % 6 === 0) ? beginGpuTimer() : null;
+    lastViewRender = { w, h, q, marchSteps, time, audioLive, audioSyncActive, pal };
+    renderViews(lastViewRender, 0, 0);
     endGpuTimer(query);
     pollGpuTimers();
     gl.viewport(0, 0, w, h);
     updatePerfHud(frameNow);
     updateFormulaHud(frameNow);
+    supersampleOnSceneDraw(scale);
+}
+// ---- Progressive supersampling ----
+// Once nothing has redrawn the scene for SUPERSAMPLE_IDLE_DELAY_MS, re-render the same frame with the ray
+// shifted to different sub-pixel positions and keep a running average, one sample per animation frame.
+// Any normal draw() (camera, sliders, music, animation) cancels it and shows the live single-sample frame.
+const SUPERSAMPLE_SAMPLES = 16, SUPERSAMPLE_IDLE_DELAY_MS = 180;
+const supersampleSupported = !!gl.getExtension('EXT_color_buffer_float');
+const ss = { tex: null, fb: null, w: 0, h: 0, count: 0, timer: 0, raf: 0, copyProgram: null, copyTexLoc: null };
+function halton(index, base) { let f = 1, r = 0; while (index > 0) {
+    f /= base;
+    r += f * (index % base);
+    index = Math.floor(index / base);
+} return r; }
+function supersampleEnsureTarget(w, h) {
+    if (ss.fb && ss.w === w && ss.h === h)
+        return true;
+    if (ss.fb) {
+        gl.deleteFramebuffer(ss.fb);
+        gl.deleteTexture(ss.tex);
+        ss.fb = ss.tex = null;
+    }
+    // Half-float keeps the running average precise; an 8-bit buffer would drift by a few levels over 16 samples.
+    const tex = gl.createTexture(), fb = gl.createFramebuffer();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    if (!ok) {
+        gl.deleteFramebuffer(fb);
+        gl.deleteTexture(tex);
+        return false;
+    }
+    Object.assign(ss, { tex, fb, w, h });
+    if (!ss.copyProgram) {
+        const copyFragment = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+out vec4 outColor;
+void main() {
+    outColor=vec4(texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb, 1.0);
+}
+`;
+        const p = gl.createProgram(), cvs = compile(gl.VERTEX_SHADER, vertex), cfs = compile(gl.FRAGMENT_SHADER, copyFragment);
+        gl.attachShader(p, cvs);
+        gl.attachShader(p, cfs);
+        gl.bindAttribLocation(p, pos, 'aPos');
+        gl.linkProgram(p);
+        gl.deleteShader(cvs);
+        gl.deleteShader(cfs);
+        if (!gl.getProgramParameter(p, gl.LINK_STATUS))
+            return false;
+        ss.copyProgram = p;
+        ss.copyTexLoc = gl.getUniformLocation(p, 'uTex');
+    }
+    return true;
+}
+function supersampleIdle() {
+    return !animationActive && !renderFramePending && !dragging && !interacting && !paramDrag && !document.hidden && renderMode !== 'ASCII';
+}
+function supersampleCancel() {
+    ss.count = 0;
+    if (ss.raf)
+        cancelAnimationFrame(ss.raf);
+    ss.raf = 0;
+    clearTimeout(ss.timer);
+    ss.timer = 0;
+}
+// Called at the end of every normal draw(): the live frame replaces any refined image, and refinement
+// restarts once the scene has been still for a moment. Reduced-resolution interaction frames never refine.
+function supersampleOnSceneDraw(scale) {
+    supersampleCancel();
+    if (!supersampleSupported || scale !== 1)
+        return;
+    ss.timer = setTimeout(() => { ss.timer = 0; if (supersampleIdle())
+        ss.raf = requestAnimationFrame(supersampleStep); }, SUPERSAMPLE_IDLE_DELAY_MS);
+}
+function supersampleStep() {
+    ss.raf = 0;
+    const v = lastViewRender;
+    if (!v || !supersampleIdle() || canvas.width !== v.w || canvas.height !== v.h || !supersampleEnsureTarget(v.w, v.h))
+        return;
+    const n = ss.count;
+    // Sample 0 is the pixel centre (identical to the live frame); later samples follow a Halton(2,3) pattern.
+    const jx = n === 0 ? 0 : halton(n, 2) - .5, jy = n === 0 ? 0 : halton(n, 3) - .5;
+    gl.useProgram(program);
+    gl.bindVertexArray(vao);
+    gl.uniform3fv(U.uPalA, v.pal.a);
+    gl.uniform3fv(U.uPalB, v.pal.b);
+    gl.uniform3fv(U.uPalC, v.pal.c);
+    gl.uniform3fv(U.uPalD, v.pal.d);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, ss.fb);
+    // Running average: new = sample/(n+1) + old·n/(n+1). With n = 0 the sample simply replaces the buffer.
+    gl.enable(gl.BLEND);
+    gl.blendColor(0, 0, 0, 1 / (n + 1));
+    gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
+    renderViews(v, jx, jy);
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, v.w, v.h);
+    gl.useProgram(ss.copyProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, ss.tex);
+    gl.uniform1i(ss.copyTexLoc, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.useProgram(program);
+    gl.uniform2f(U.uJitter, 0, 0);
+    ss.count = n + 1;
+    const fps = $('perfFps');
+    if (fps)
+        fps.textContent = ss.count < SUPERSAMPLE_SAMPLES ? `REFINING ${ss.count}/${SUPERSAMPLE_SAMPLES}` : `STILL · ${SUPERSAMPLE_SAMPLES}× AA`;
+    if (ss.count < SUPERSAMPLE_SAMPLES)
+        ss.raf = requestAnimationFrame(supersampleStep);
 }
 let coverageProbeTarget = null;
 function ensureCoverageProbeTarget() {
@@ -807,7 +1018,30 @@ function chooseVisibleZoom(sceneValue, desired) {
     return bestCoverage >= MIN_VISIBLE_COVERAGE ? bestZoom : null;
 }
 function requestRender(scale = 1) { draw(scale); updateFormulaHud(performance.now()); updateNowPlayingHud(performance.now()); if (sliceDirty)
-    renderSlicePreview(); }
+    renderSlicePreviewThrottled(); }
+// Input events (sliders, drags) can arrive far faster than a frame. Coalesce them into one render per
+// animation frame instead of drawing synchronously on every event, which backs up the main thread.
+let renderFramePending = false;
+function scheduleRender() {
+    if (renderFramePending)
+        return;
+    renderFramePending = true;
+    requestAnimationFrame(() => { renderFramePending = false; requestRender(interacting ? .65 : 1); });
+}
+// The 2D slices are computed on the CPU (~10+ ms). While values are changing, refresh them at most
+// every SLICE_MIN_INTERVAL_MS and always finish with a trailing refresh so the final value is shown.
+const SLICE_MIN_INTERVAL_MS = 90;
+let sliceTrailingTimer = 0;
+function renderSlicePreviewThrottled() {
+    const wait = SLICE_MIN_INTERVAL_MS - (performance.now() - lastSliceTime);
+    if (wait <= 0) {
+        renderSlicePreview();
+        return;
+    }
+    if (!sliceTrailingTimer)
+        sliceTrailingTimer = setTimeout(() => { sliceTrailingTimer = 0; if (sliceDirty)
+            renderSlicePreview(); }, wait);
+}
 function updateAll() { renderPage(); updateStatus(); if (audioEnabled)
     syncAudio(); sliceDirty = true; if (colorEnabled || autoRunning)
     ensureAnimation();
@@ -836,8 +1070,7 @@ function refreshAudioPanel() { updatePaletteHud(); updateAudioGlobalStatus(); co
     proc.textContent = proceduralMode ? 'PROC ON' : 'PROC OFF';
     proc.classList.toggle('active', proceduralMode);
 } const scene = $('sceneName'); if (scene)
-    scene.textContent = sceneDirector.name || 'STANDBY'; const theme = $('colorThemeName'); if (theme)
-    theme.textContent = musicPaletteOverrideActive() ? 'PROCEDURAL / MUSIC SYNC' : colorThemes[colorThemeIndex].name; const beat = $('beatRead'); if (beat)
+    scene.textContent = sceneDirector.name || 'STANDBY'; const beat = $('beatRead'); if (beat)
     beat.textContent = (sceneDirector.beatsInPhrase || 0) + ' / ' + (sceneDirector.phraseLength || 8) + '  ·  ' + Math.round(audioBands.beatPulse * 100) + '%'; }
 function setRenderMode(mode) { if (!renderModes.includes(mode))
     return; renderMode = mode; try {
@@ -851,7 +1084,11 @@ else
     requestRender(1); log('Viewport render mode → ' + mode + '.'); }
 function setParam(id, v) { const s = specs.find(x => x.id === id); if (!s || !Number.isFinite(v))
     return; if (AUTO_CONTROL_PARAMS.has(id) && !audioMotionApplying)
-    registerManualControlActivity(); state[id] = clamp(v, s.min, s.max); if (audioReactiveEnabled && !audioMotionApplying && audioMotionBase && id in audioMotionBase)
+    registerManualControlActivity(); state[id] = clamp(v, s.min, s.max); if (PERSISTED_PARAMS.includes(id))
+    try {
+        localStorage.setItem('qjos.' + id, String(state[id]));
+    }
+    catch { } if (audioReactiveEnabled && !audioMotionApplying && audioMotionBase && id in audioMotionBase)
     audioMotionBase[id] = state[id]; if (paramDrag || page === 'audio')
     refreshParameterRows();
 else
@@ -859,8 +1096,8 @@ else
     syncAudio(); if (colorEnabled || autoRunning || audioReactiveEnabled)
     ensureAnimation();
 else
-    requestRender(interacting ? .65 : 1); }
-function visibleParamIds() { return page === 'fractal' ? ['iterations', 'bailout', 'slice', 'cx', 'cy', 'cz', 'cw', 'colorMix', 'colorSpeed', 'colorScale', 'quality'] : page === 'camera' ? ['eyeSeparation', 'zoom', 'yaw', 'pitch'] : page === 'audio' ? ['volume', 'bassMix', 'bassHz', 'filterHz', 'modDepth', 'motionAmount', 'audioColorMix', 'beatZoomAmount'] : specs.map(s => s.id); }
+    scheduleRender(); }
+function visibleParamIds() { return page === 'fractal' ? ['iterations', 'bailout', 'slice', 'cx', 'cy', 'cz', 'cw', 'colorMix', 'colorSpeed', 'colorScale', 'quality', 'edgeSmoothing', 'brightness'] : page === 'camera' ? ['eyeSeparation', 'zoom', 'yaw', 'pitch'] : page === 'audio' ? ['volume', 'bassMix', 'bassHz', 'filterHz', 'modDepth', 'motionAmount', 'audioColorMix', 'beatZoomAmount'] : specs.map(s => s.id); }
 function changeSelection(dir) { const ids = visibleParamIds(), current = specs[selected]?.id, at = ids.indexOf(current), next = ids[(at < 0 ? 0 : (at + dir + ids.length) % ids.length)]; selected = specs.findIndex(s => s.id === next); renderPage(); }
 function changeSelected(dir, mult = 1) { const s = specs[selected]; if (!s)
     return; setParam(s.id, state[s.id] + s.step * dir * mult); }
@@ -1027,11 +1264,12 @@ function captureSceneState() { return { cx: state.cx, cy: state.cy, cz: state.cz
 function wrapAngle(a) { return ((a + 180) % 360 + 360) % 360 - 180; }
 function lerp(a, b, t) { return a + (b - a) * t; }
 function lerpAngle(a, b, t) { let d = ((b - a + 540) % 360) - 180; return a + d * t; }
+// Palette phase (d) is periodic with period 1, so blend it the short way round the colour wheel.
+function lerpPhase(a, b, t) { return a + ((((b - a) % 1) + 1.5) % 1 - .5) * t; }
 function blendPalette(a, b, t) { const out = {}; for (const k of ['a', 'b', 'c', 'd'])
-    out[k] = a[k].map((v, i) => lerp(v, b[k][i], t)); return out; }
+    out[k] = a[k].map((v, i) => k === 'd' ? lerpPhase(v, b[k][i], t) : lerp(v, b[k][i], t)); return out; }
 function paletteAt(now = performance.now()) { const p = paletteTransition, t = clamp((now - p.start) / Math.max(1, p.duration), 0, 1); return blendPalette(p.from, p.to, t); }
 let proceduralPaletteState = { from: null, to: null, start: 0, duration: 1, nextChange: 0 };
-let proceduralPaletteReturn = null;
 function musicPaletteOverrideActive() { return proceduralMode && audioReactiveEnabled && hasLiveAudioSource(); }
 let recentProceduralPaletteIndices = [];
 function buildProceduralMusicPalette() {
@@ -1081,7 +1319,8 @@ function proceduralPaletteAt(now = performance.now()) {
 let audioSyncPaletteCurrent = null, audioSyncPaletteLast = 0;
 function audioSyncPaletteAt(now = performance.now()) {
     const b = audioBands, energy = clamp(b.level, 0, 1);
-    const hue = ((.57 + b.bass * .19 + b.mid * .27 + b.high * .39 + b.beatPulse * .13) % 1 + 1) % 1;
+    // No beatPulse in the hue: beats pulse brightness in the shader instead of yanking the palette around.
+    const hue = ((.57 + b.bass * .19 + b.mid * .27 + b.high * .39) % 1 + 1) % 1;
     const target = {
         a: [.37 + energy * .10, .36 + b.mid * .10, .40 + b.high * .09],
         b: [.27 + b.bass * .10, .27 + b.mid * .11, .29 + b.high * .12],
@@ -1095,7 +1334,8 @@ function audioSyncPaletteAt(now = performance.now()) {
     }
     const dt = clamp((now - audioSyncPaletteLast) / 1000, 0, .12);
     audioSyncPaletteLast = now;
-    const amount = 1 - Math.exp(-dt * (b.beatPulse > .35 ? 4.8 : 1.65));
+    // ~1.6 s time constant: the palette glides with the music instead of snapping 4.8×/s on every beat.
+    const amount = 1 - Math.exp(-dt * .62);
     for (const key of ['a', 'b', 'c', 'd']) {
         for (let i = 0; i < 3; i++) {
             let delta = target[key][i] - audioSyncPaletteCurrent[key][i];
@@ -1108,26 +1348,44 @@ function audioSyncPaletteAt(now = performance.now()) {
     }
     return audioSyncPaletteCurrent;
 }
-function paletteForRender(now = performance.now()) {
-    if (musicPaletteOverrideActive())
-        return proceduralPaletteAt(now);
-    if (proceduralPaletteReturn) {
-        const t = clamp((now - proceduralPaletteReturn.start) / Math.max(1, proceduralPaletteReturn.duration), 0, 1), ease = t * t * (3 - 2 * t);
-        const out = blendPalette(proceduralPaletteReturn.from, paletteAt(now), ease);
-        if (t >= 1)
-            proceduralPaletteReturn = null;
-        return out;
+// Which palette owns the screen: the manual/global palette, the live spectrum (Audio Sync),
+// or the procedural music palette (Audio Sync in procedural mode).
+function paletteSource() {
+    if (!(audioReactiveEnabled && hasLiveAudioSource()))
+        return 'manual';
+    return proceduralMode ? 'procedural' : 'spectral';
+}
+function clonePalette(p) { return { a: [...p.a], b: [...p.b], c: [...p.c], d: [...p.d] }; }
+let shownPalette = null, shownPaletteSource = null, paletteSourceFade = null;
+const PALETTE_SOURCE_FADE_MS = 1800;
+// The palette that is actually drawn this frame. When the source changes, it crossfades from
+// whatever was last on screen, so switching audio, Audio Sync or procedural mode never jumps.
+function displayPaletteAt(now = performance.now()) {
+    const source = paletteSource();
+    if (source !== shownPaletteSource) {
+        if (shownPalette)
+            paletteSourceFade = { from: clonePalette(shownPalette), start: now, duration: PALETTE_SOURCE_FADE_MS };
+        shownPaletteSource = source;
     }
-    return paletteAt(now);
+    let pal = source === 'procedural' ? proceduralPaletteAt(now) : source === 'spectral' ? audioSyncPaletteAt(now) : paletteAt(now);
+    if (paletteSourceFade) {
+        const t = clamp((now - paletteSourceFade.start) / paletteSourceFade.duration, 0, 1), ease = t * t * (3 - 2 * t);
+        pal = blendPalette(paletteSourceFade.from, pal, ease);
+        if (t >= 1)
+            paletteSourceFade = null;
+    }
+    shownPalette = clonePalette(pal);
+    return pal;
+}
+// True while the displayed palette still has to move: a pending source change or a running crossfade.
+function paletteSourceFadeActive(now = performance.now()) {
+    return paletteSource() !== shownPaletteSource || (!!paletteSourceFade && now < paletteSourceFade.start + paletteSourceFade.duration);
 }
 function beginProceduralPaletteOverride(now = performance.now()) {
-    const from = paletteForRender(now);
-    proceduralPaletteReturn = null;
-    proceduralPaletteState = { from, to: buildProceduralMusicPalette(), start: now, duration: randRange(3600, 5200), nextChange: now + randRange(8500, 14500) };
+    proceduralPaletteState = { from: paletteAt(now), to: buildProceduralMusicPalette(), start: now, duration: randRange(3600, 5200), nextChange: now + randRange(8500, 14500) };
 }
-function releaseProceduralPaletteOverride(now = performance.now()) {
-    if (musicPaletteOverrideActive())
-        proceduralPaletteReturn = { from: proceduralPaletteAt(now), start: now, duration: 2600 };
+function releaseProceduralPaletteOverride() {
+    // displayPaletteAt() fades out from the palette that was on screen; only the generator state is reset here.
     proceduralPaletteState = { from: null, to: null, start: 0, duration: 1, nextChange: 0 };
 }
 function updatePaletteHud() {
@@ -1139,15 +1397,16 @@ function updatePaletteHud() {
         }
         select.value = String(colorThemeIndex);
     }
-    const overridden = musicPaletteOverrideActive(), audioSyncActive = audioReactiveEnabled && hasLiveAudioSource(), headBadge = document.querySelector('#paletteHud .floatHead b');
+    // Single owner of the palette labels; mirrors paletteSource(), which decides what is drawn.
+    const source = paletteSource(), headBadge = document.querySelector('#paletteHud .floatHead b');
     if (headBadge)
-        headBadge.textContent = audioSyncActive ? 'MUSIC / AUDIO SYNC' : 'GLOBAL / MANUAL';
+        headBadge.textContent = source === 'manual' ? 'GLOBAL / MANUAL' : 'MUSIC / AUDIO SYNC';
     const name = $('paletteCurrentName');
     if (name)
-        name.textContent = audioSyncActive ? 'LIVE SPECTRUM' : colorThemes[colorThemeIndex].name;
+        name.textContent = source === 'procedural' ? 'PROCEDURAL' : source === 'spectral' ? 'LIVE SPECTRUM' : colorThemes[colorThemeIndex].name;
     const audioName = $('colorThemeName');
     if (audioName)
-        audioName.textContent = audioSyncActive ? 'SPECTRAL / MUSIC SYNC' : colorThemes[colorThemeIndex].name;
+        audioName.textContent = source === 'procedural' ? 'PROCEDURAL / MUSIC SYNC' : source === 'spectral' ? 'SPECTRAL / MUSIC SYNC' : colorThemes[colorThemeIndex].name;
 }
 function setColorTheme(index, quiet = false, now = performance.now()) {
     index = ((index % colorThemes.length) + colorThemes.length) % colorThemes.length;
@@ -1989,7 +2248,7 @@ function ensureAnimation() { if (animationActive || document.hidden)
 function animationFrame(now) { if (document.hidden) {
     animationActive = false;
     return;
-} if (!autoRunning && !colorEnabled && !inertiaActive && !hasLiveAudioSource() && !paletteTransitionActive(now)) {
+} if (!autoRunning && !colorEnabled && !inertiaActive && !hasLiveAudioSource() && !paletteTransitionActive(now) && !paletteSourceFadeActive(now)) {
     animationActive = false;
     requestRender();
     renderMusicVisualizer(now);
@@ -2010,8 +2269,10 @@ function animationFrame(now) { if (document.hidden) {
     renderMusicVisualizer(now);
     updateNowPlayingHud(now);
     updateFormulaHud(now);
-    if (sliceDirty || now - lastSliceTime > 820)
+    if (now - lastSliceTime > 820)
         renderSlicePreview(now / 1000);
+    else if (sliceDirty)
+        renderSlicePreviewThrottled();
     if (audioEnabled && (autoRunning || audioReactiveEnabled) && now - lastAudioSync > 180) {
         syncAudio();
         lastAudioSync = now;
@@ -3002,7 +3263,7 @@ $('sliceOffset')?.addEventListener('input', e => {
     catch { }
     sliceDirty = true;
     updateMathHud();
-    renderSlicePreview();
+    renderSlicePreviewThrottled();
 });
 for (const k of ['cx', 'cy', 'cz', 'cw'])
     $('mini' + k[0].toUpperCase() + k.slice(1))?.addEventListener('input', e => setParam(k, Number(e.target.value)));

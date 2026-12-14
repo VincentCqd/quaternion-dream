@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Fixed shader startup: `#version 300 es` must be on the first line of each shader.
+- Colour: palettes now colour the fractal with Color Waves off; procedural music palettes reach the screen; palette source changes crossfade from what is on screen; palette labels agree; theme crossfades take the short way round the colour wheel.
+- Audio Sync colour no longer strobes: colour phases are integrated per frame from smoothed bands instead of `rate × uTime`, and beats pulse the glow rather than the hue.
+- Fast slider drags no longer freeze the page: renders are coalesced to one per frame and the CPU-drawn 2D slices are throttled.
+- Anti-aliasing: rays stop at pixel scale with edge coverage blending, plus progressive 16× supersampling while the view is still.
+- New Fractal tab sliders: EDGE SMOOTHING and BRIGHTNESS (both saved in `localStorage`).
+- Key hints on the Fractal and View tabs and in the viewport follow the current key map instead of fixed keys.
+
 ## 0.1.0 — initial GitHub-ready source package
 
 - Added a static project structure with separate HTML, CSS and JavaScript files.
