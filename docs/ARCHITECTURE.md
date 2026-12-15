@@ -4,9 +4,14 @@ This document maps the current implementation. It describes the code as it exist
 
 ## Runtime model
 
-QJ/OS is a static browser application. `index.html` loads `src/styles.css` and `src/app.js`. The application uses native browser APIs and has no runtime package dependencies.
+QJ/OS is a static browser application. `index.html` loads `src/styles.css` and `src/app.js` as an ES module (`type="module"`, so it must be served over HTTP, not opened from `file://`). The application uses native browser APIs and has no runtime package dependencies.
 
-The main script is intentionally kept as one file for now. It relies on shared application state, DOM references and event handlers. Splitting it into ES modules is a reasonable future refactor, but should be done as a deliberate change with regression testing.
+`src/app.js` still holds the shared application state, DOM references and event handlers. Code with no DOM, WebGL or state dependency is imported from `src/lib/`:
+
+- `src/lib/math.js`: `clamp`, `lerp`, `wrapAngle`, `lerpAngle`, `lerpPhase`, `halton`, `midiToHz`, `randRange`, `pickOne`.
+- `src/lib/palette.js`: the `colorThemes` table, `blendPalette` and `clonePalette`.
+
+These are covered by `tests/lib.test.js` (`npm test`). Palette functions that read live audio or transition state (`paletteAt`, `proceduralPaletteAt`, `audioSyncPaletteAt`, `displayPaletteAt`) stay in `src/app.js`.
 
 ## Rendering pipeline
 
@@ -67,7 +72,7 @@ If the codebase grows, a low-risk sequence would be:
 
 1. Add tests around quaternion math helpers and parameter clamping.
 2. Move shader strings to separate `.glsl` files (requires asynchronous loading or a bundling step).
-3. Extract pure math and palette helpers into modules.
+3. ~~Extract pure math and palette helpers into modules.~~ Done: `src/lib/`.
 4. Extract Web Audio input/analysis into an audio subsystem.
 5. Extract HUD persistence and layout handling.
 6. Convert the remaining shared runtime state into an explicit application object before splitting event handlers into modules.

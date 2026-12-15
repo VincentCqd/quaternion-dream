@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Code: `src/app.js` now loads as an ES module and imports pure math and palette helpers from `src/lib/math.js` and `src/lib/palette.js`, with unit tests (`npm test`). No behaviour change, except that the app must now be opened through a local server rather than from `file://`.
+
 ## 0.2.0 — 2026-12-15
 
 - Phones and tablets: detected from touch hardware and screen size (so it also works in the browser's "Desktop site" mode). Portrait puts the settings panel under the 3D view, landscape beside it; the terminal and most floating panels start hidden (switch them back on in the HUD tab). Lower default render scale, a pixel budget of about 0.5 megapixels and 6 still-frame samples instead of 16.
