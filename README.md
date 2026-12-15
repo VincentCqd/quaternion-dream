@@ -118,4 +118,4 @@ To reset the workstation's saved preferences, clear site data for `http://127.0.
 
 ## License
 
-No license has been selected for this repository. Before making a public repository and inviting reuse, choose and add a license that reflects how you want the project to be used. Without a license, normal copyright restrictions apply.
+Released under the [MIT License](LICENSE).
