@@ -2,6 +2,7 @@
   "name": "qj-os-quaternion-julia-workstation",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "A browser-based WebGL2 quaternion Julia set visualizer and audio-reactive workstation.",
   "scripts": {
     "check": "node --check src/app.js",
