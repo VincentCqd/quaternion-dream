@@ -14,9 +14,21 @@ The main script is intentionally kept as one file for now. It relies on shared a
 2. Vertex and fragment shader source are declared in the `vertex` and `fragment` template literals near the top of `src/app.js`.
 3. The fragment shader evaluates the quaternion Julia distance estimator, ray-marches the surface, estimates normals and shades the surface.
 4. `draw()` handles viewport sizing, quality scaling, camera uniforms, palette uniforms, render style and stereo passes.
-5. The 2D slice previews use Canvas 2D and are refreshed independently from the main WebGL frame.
+5. The 2D slice previews (`#slice2d` for x-y, `#sliceOrth2d` for x-z) are rendered on the GPU, separately from the main view (see below).
+
+## 2D slice panels
+
+Each slice canvas gets its own small WebGL2 context, created lazily by `sliceGpuRenderer()` and cached in `sliceGpuRenderers`. It reuses the main `vertex` shader with the `SLICE_FRAGMENT` shader, which runs the same quaternion iteration and palette colouring as the former CPU loop (`uPlane` selects x-y or x-z). `renderSlicePlane()` sets the uniforms and draws one full-screen quad per canvas; `renderSlicePreview()` redraws both panels.
+
+A redraw costs under 1 ms, so `renderSlicePreviewThrottled()` refreshes the slices every frame while they are dirty (`sliceDirty`). If WebGL2 is unavailable for a slice canvas, `renderSlicePlane()` falls back to the per-pixel JavaScript loop drawn with Canvas 2D, and refreshes are then throttled to `SLICE_MIN_INTERVAL_MS` with a trailing redraw. A slice context that is lost is skipped (never redrawn on the CPU) until the browser restores it, at which point the renderer is rebuilt.
+
+The orthogonal slice canvas tracks its panel size instead of being stretched from its initial 190×112.
 
 The `uCoverageMode` shader branch and `probeSceneCoverage()` provide a low-resolution visibility estimate for scene/zoom candidate checks. This is separate from the final full-resolution render.
+
+## GPU context loss
+
+If the browser drops the main WebGL context, the `webglcontextlost` / `webglcontextrestored` handlers rebuild the renderer with `initMainGl()` and halve the pixel budget (`gpuPixelBudget()`, based on `GPU_PIXEL_BUDGET`) for the rest of the session. On phones and tablets (`IS_MOBILE`) the budget starts at about 0.5 megapixels.
 
 ## State and controls
 

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-15
+
 - Phones and tablets: detected from touch hardware and screen size (so it also works in the browser's "Desktop site" mode). Portrait puts the settings panel under the 3D view, landscape beside it; the terminal and most floating panels start hidden (switch them back on in the HUD tab). Lower default render scale, a pixel budget of about 0.5 megapixels and 6 still-frame samples instead of 16.
 - Recover from a lost GPU context instead of leaving a blank (white) view: the renderer and 2D slices are rebuilt and the pixel budget is halved for the rest of the session. Non-finite pixel values fall back to the background colour.
 - Fixed shader startup: `#version 300 es` must be on the first line of each shader.

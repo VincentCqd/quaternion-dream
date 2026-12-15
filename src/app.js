@@ -1190,8 +1190,8 @@ function scheduleRender() {
     renderFramePending = true;
     requestAnimationFrame(() => { renderFramePending = false; requestRender(interacting ? .65 : 1); });
 }
-// The 2D slices are computed on the CPU (~10+ ms). While values are changing, refresh them at most
-// every SLICE_MIN_INTERVAL_MS and always finish with a trailing refresh so the final value is shown.
+// On the GPU the 2D slices redraw every frame. On the CPU fallback (~10+ ms) they refresh at most every
+// SLICE_MIN_INTERVAL_MS while values change, with a trailing refresh so the final value is shown.
 const SLICE_MIN_INTERVAL_MS = 90;
 let sliceTrailingTimer = 0;
 function renderSlicePreviewThrottled() {
