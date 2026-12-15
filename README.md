@@ -61,8 +61,13 @@ The project intentionally stays browser-native:
 .
 ├── index.html             # Application shell and static UI markup
 ├── src/
-│   ├── app.js             # WebGL, audio, interaction, state and UI logic
+│   ├── app.js             # WebGL, audio, interaction, state and UI logic (entry module)
+│   ├── lib/
+│   │   ├── math.js        # Pure numeric helpers (clamp, lerp, angles, Halton, MIDI → Hz)
+│   │   └── palette.js     # Colour themes and palette blending
 │   └── styles.css         # Workstation and viewport styling
+├── tests/
+│   └── lib.test.js        # Unit tests for src/lib (Node's built-in test runner)
 ├── docs/
 │   └── ARCHITECTURE.md   # Code map and subsystem notes
 ├── start_windows.bat
@@ -71,16 +76,15 @@ The project intentionally stays browser-native:
 └── README.md
 ```
 
-The JavaScript is a single browser script rather than ES modules because the current application shares a large set of runtime state and event handlers. It has been formatted for readability, with the GLSL shader source formatted inside its template literals. The project does not need `npm install`.
+The JavaScript is loaded as native ES modules, with no bundler. `src/app.js` is the entry module and still holds the shared runtime state and event handlers; pure helpers with no DOM or state live in `src/lib/` and are imported. Because browsers only load modules over HTTP, open the app through a local server (above), not by double-clicking `index.html`. It has been formatted for readability, with the GLSL shader source formatted inside its template literals. The project does not need `npm install`.
 
-### Validate JavaScript syntax
+### Validate JavaScript syntax and run tests
 
-Node.js 18 or newer is only needed for this optional check:
+Node.js 18 or newer is only needed for these optional checks:
 
 ```sh
-npm run check
-# or
-node --check src/app.js
+npm run check   # syntax check of src/app.js and src/lib/*.js
+npm test        # unit tests for src/lib
 ```
 
 ### Where to start reading

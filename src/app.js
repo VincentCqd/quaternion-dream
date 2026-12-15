@@ -1,5 +1,6 @@
-// QJ/OS application entry point. Browser-native JavaScript; no bundler required.
-'use strict';
+// QJ/OS application entry point. Browser-native ES module (strict by default); no bundler required.
+import { clamp, lerp, lerpAngle, wrapAngle, halton, midiToHz, randRange, pickOne } from './lib/math.js';
+import { colorThemes, blendPalette, clonePalette } from './lib/palette.js';
 const $ = id => document.getElementById(id);
 const IS_MOBILE = (() => {
     try {
@@ -351,16 +352,6 @@ let audioInputElement = null, audioInputNode = null, audioInputUrl = null, audio
 let tabCaptureStartedAt = 0, lastNowPlayingUpdate = 0, audioTrackName = '';
 let audioInputKind = 'NONE';
 const audioBands = { bass: 0, mid: 0, high: 0, level: 0, beatPulse: 0, fastBass: 0, slowBass: 0, beatCount: 0, lastBeat: 0, lastUpdate: 0 };
-const colorThemes = [
-    { name: 'AURORA', a: [.50, .50, .50], b: [.48, .48, .48], c: [1, 1, 1], d: [0, .10, .20] },
-    { name: 'EMBER', a: [.52, .40, .30], b: [.48, .32, .23], c: [1, .82, .62], d: [0, .08, .15] },
-    { name: 'ABYSS', a: [.34, .48, .58], b: [.34, .44, .46], c: [1, 1, 1], d: [.50, .40, .18] },
-    { name: 'ULTRAVIOLET', a: [.40, .32, .56], b: [.38, .32, .46], c: [.92, 1.08, .82], d: [.36, .62, .88] },
-    { name: 'TOXIC', a: [.38, .50, .30], b: [.35, .50, .30], c: [1, 1, 1], d: [.22, .42, .08] },
-    { name: 'ROSE GOLD', a: [.56, .38, .43], b: [.42, .30, .34], c: [1, .92, .78], d: [.02, .12, .58] },
-    { name: 'NEON', a: [.48, .46, .56], b: [.48, .48, .44], c: [1, 1, 1], d: [.35, .62, .95] },
-    { name: 'MONOCHROME', a: [.42, .42, .42], b: [.40, .40, .40], c: [1, 1, 1], d: [0, 0, 0] }
-];
 let colorThemeIndex = (() => { try {
     const n = parseInt(localStorage.getItem('qjos.colorTheme') || '0', 10);
     return Number.isInteger(n) && n >= 0 && n < colorThemes.length ? n : 0;
@@ -396,7 +387,6 @@ let orbitVelocityYaw = 0, orbitVelocityPitch = 0, inertiaActive = false, lastIne
 const musicViz = $('musicViz'), musicVizCtx = musicViz.getContext('2d');
 const musicVizPeaks = new Float32Array(48);
 const sceneKeys = ['cx', 'cy', 'cz', 'cw', 'slice', 'iterations', 'bailout', 'yaw', 'pitch', 'zoom'];
-const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const actionLabels = { panLeft: 'Camera / pan left', panRight: 'Camera / pan right', panUp: 'Camera / pan up', panDown: 'Camera / pan down', yawLeft: 'Camera / yaw left', yawRight: 'Camera / yaw right', pitchUp: 'Camera / pitch up', pitchDown: 'Camera / pitch down', zoomIn: 'Camera / zoom in', zoomOut: 'Camera / zoom out', paramPrev: 'Parameter / previous', paramNext: 'Parameter / next', paramDec: 'Parameter / decrease', paramInc: 'Parameter / increase', stereoToggle: 'Stereo / enable or disable', stereoSwap: 'Stereo / parallel ↔ cross-eye', colorToggle: 'Color waves / toggle', autoToggle: 'Auto explore / toggle', audioToggle: 'Local synth / toggle (external music unaffected)', mouseToggle: 'Mouse orbit / toggle' };
 const defaultBindings = { panLeft: 'ArrowLeft', panRight: 'ArrowRight', panUp: 'ArrowUp', panDown: 'ArrowDown', yawLeft: 'KeyQ', yawRight: 'KeyE', pitchUp: 'KeyR', pitchDown: 'KeyF', zoomIn: 'KeyI', zoomOut: 'KeyK', paramPrev: 'BracketLeft', paramNext: 'BracketRight', paramDec: 'KeyM', paramInc: 'Comma', stereoToggle: 'KeyV', stereoSwap: 'KeyX', colorToggle: 'KeyC', autoToggle: 'KeyG', audioToggle: 'KeyU', mouseToggle: 'KeyB' };
 let bindings = { ...defaultBindings };
@@ -914,11 +904,6 @@ canvas.addEventListener('webglcontextrestored', () => {
     }
     requestRender();
 });
-function halton(index, base) { let f = 1, r = 0; while (index > 0) {
-    f /= base;
-    r += f * (index % base);
-    index = Math.floor(index / base);
-} return r; }
 function supersampleEnsureTarget(w, h) {
     if (ss.fb && ss.w === w && ss.h === h)
         return true;
@@ -1349,7 +1334,6 @@ function createSynthGraph() {
     audioGraph = { master, comp, pan, padFilter, bassFilter, bassGain, padGain, echo, feedback, echoGain, pad1, pad2, pad3, bassSub, bassHarm, lfo, lfoGain, breathe, breatheGain, drift, driftGain, subPulse, subPulseGain };
     return audioGraph;
 }
-function midiToHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
 function smoothParam(p, v, tc = .16) { if (!audioContext || !p)
     return; const n = audioContext.currentTime; p.cancelScheduledValues(n); p.setTargetAtTime(v, n, tc); }
 function sonifiedFrequency() { const x = (state.cx + 1.2) / 2.4, y = (state.cy + 1.2) / 2.4, z = (state.cz + 1.2) / 2.4, w = (state.cw + 1.2) / 2.4, idx = clamp(Math.round(x * 8 + y * 6 + z * 4 + w * 2), 0, 20), scale = [0, 2, 3, 5, 7, 9, 10, 12, 14, 15, 17, 19, 21, 22, 24, 26, 27, 29, 31, 33, 36]; return midiToHz(36 + scale[idx]); }
@@ -1423,13 +1407,6 @@ else if (!next && proceduralMode) {
 else
     renderPage(); log('Procedural audio director ' + (proceduralMode ? 'enabled · generating non-repeating scenes and music-driven palettes.' : 'disabled · using curated scenes and the manual palette.')); scheduleIdleAutoResume(); }
 function captureSceneState() { return { cx: state.cx, cy: state.cy, cz: state.cz, cw: state.cw, slice: state.slice, iterations: state.iterations, bailout: state.bailout, yaw: state.yaw, pitch: state.pitch, zoom: state.zoom, panX, panY }; }
-function wrapAngle(a) { return ((a + 180) % 360 + 360) % 360 - 180; }
-function lerp(a, b, t) { return a + (b - a) * t; }
-function lerpAngle(a, b, t) { let d = ((b - a + 540) % 360) - 180; return a + d * t; }
-// Palette phase (d) is periodic with period 1, so blend it the short way round the colour wheel.
-function lerpPhase(a, b, t) { return a + ((((b - a) % 1) + 1.5) % 1 - .5) * t; }
-function blendPalette(a, b, t) { const out = {}; for (const k of ['a', 'b', 'c', 'd'])
-    out[k] = a[k].map((v, i) => k === 'd' ? lerpPhase(v, b[k][i], t) : lerp(v, b[k][i], t)); return out; }
 function paletteAt(now = performance.now()) { const p = paletteTransition, t = clamp((now - p.start) / Math.max(1, p.duration), 0, 1); return blendPalette(p.from, p.to, t); }
 let proceduralPaletteState = { from: null, to: null, start: 0, duration: 1, nextChange: 0 };
 function musicPaletteOverrideActive() { return proceduralMode && audioReactiveEnabled && hasLiveAudioSource(); }
@@ -1517,7 +1494,6 @@ function paletteSource() {
         return 'manual';
     return proceduralMode ? 'procedural' : 'spectral';
 }
-function clonePalette(p) { return { a: [...p.a], b: [...p.b], c: [...p.c], d: [...p.d] }; }
 let shownPalette = null, shownPaletteSource = null, paletteSourceFade = null;
 const PALETTE_SOURCE_FADE_MS = 1800;
 // The palette that is actually drawn this frame. When the source changes, it crossfades from
@@ -1600,8 +1576,6 @@ function pickRandomScenePalette(now = performance.now()) {
     setColorTheme(index, true, now);
 }
 function paletteTransitionActive(now = performance.now()) { return now < paletteTransition.start + paletteTransition.duration; }
-function randRange(min, max) { return min + Math.random() * (max - min); }
-function pickOne(items) { return items[Math.floor(Math.random() * items.length)]; }
 function randomZoomDistance(bands = audioBands) {
     // Keep a broad range of camera scales; the coverage probe below rejects empty destinations
     // while music is present, but deliberately relaxes this when the track is nearly silent.
