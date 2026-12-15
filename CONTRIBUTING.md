@@ -24,6 +24,14 @@ Thanks for taking an interest in QJ/OS.
 npm run check
 ```
 
+To also run the headless smoke test (page loads, WebGL2 shaders compile, the fractal view draws), the same one CI runs on every push and pull request:
+
+```sh
+npm ci
+npx playwright install chromium
+npm test
+```
+
 Then open the app in a WebGL2-capable browser and manually test the affected view, audio and presentation modes. Syntax validation does not replace GPU/audio runtime testing.
 
 ## Pull requests

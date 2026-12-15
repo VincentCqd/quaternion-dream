@@ -5,9 +5,14 @@
   "description": "A browser-based WebGL2 quaternion Julia set visualizer and audio-reactive workstation.",
   "scripts": {
     "check": "node --check src/app.js",
-    "serve": "python -m http.server 8765 --bind 127.0.0.1"
+    "serve": "python -m http.server 8765 --bind 127.0.0.1",
+    "smoke": "node tests/smoke.mjs",
+    "test": "npm run check && npm run smoke"
   },
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
   }
 }
